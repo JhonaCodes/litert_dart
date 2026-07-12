@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- `ask`/`askStream` accept a `think` flag to enable the model's thinking mode
+  (reasoning emitted before the answer, wrapped in channel markers).
+
 ## 0.1.0
 
 - First working release.

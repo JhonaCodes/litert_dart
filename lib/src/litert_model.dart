@@ -68,9 +68,13 @@ class LiteRtModel {
   }
 
   /// Answers [prompt] and returns the full text (concatenates the stream).
-  Future<String> ask(String prompt) async {
+  ///
+  /// When [think] is true, the model reasons before answering; the reasoning is
+  /// emitted wrapped in `<|channel>thought\n…<channel|>` markers before the
+  /// answer (models that support a thinking mode, e.g. Gemma-4).
+  Future<String> ask(String prompt, {bool think = false}) async {
     final buffer = StringBuffer();
-    await for (final chunk in askStream(prompt)) {
+    await for (final chunk in askStream(prompt, think: think)) {
       buffer.write(chunk);
     }
     return buffer.toString().trim();
@@ -78,14 +82,17 @@ class LiteRtModel {
 
   /// Answers [prompt] emitting the text token by token, as it is generated.
   /// Serialized with the other calls (one live conversation at a time).
-  Stream<String> askStream(String prompt) async* {
+  ///
+  /// When [think] is true, thinking chunks are emitted wrapped in
+  /// `<|channel>thought\n…<channel|>` markers before the answer.
+  Stream<String> askStream(String prompt, {bool think = false}) async* {
     if (_closed) {
       throw StateError('LiteRtModel has already been closed.');
     }
     await _lock.acquire();
     try {
       _client.createConversation();
-      yield* _client.chat(prompt);
+      yield* _client.chat(prompt, enableThinking: think);
     } finally {
       _lock.release();
     }
