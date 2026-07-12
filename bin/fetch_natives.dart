@@ -1,22 +1,22 @@
-// Descarga los binarios nativos de LiteRT-LM (los .dylib/.so que necesita el
-// FFI) desde el release público de GitHub y los deja en ./native/<plataforma>/.
+// Downloads the LiteRT-LM native libraries (the .dylib/.so the FFI needs) and
+// places them in ./native/<platform>/.
 //
-// Uso (desde el proyecto que consume litert_dart):
+// Usage (from the project that consumes litert_dart):
 //   dart run litert_dart:fetch_natives
 //
-// Los binarios provienen de github.com/DenisovAV/flutter_gemma (release
-// native-v0.13.1-a), verificados por SHA256. litert_dart no los versiona: cada
-// proyecto los baja una vez a su propio ./native/.
+// The binaries are hosted on THIS project's own GitHub release (so we don't
+// depend on any third party), SHA256-verified. litert_dart does not version
+// them: each project downloads them once into its own ./native/.
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
-const _tag = 'native-v0.13.1-a';
+const _tag = 'native-v0.13.1';
 const _base =
-    'https://github.com/DenisovAV/flutter_gemma/releases/download/$_tag';
+    'https://github.com/JhonaCodes/litert_dart/releases/download/$_tag';
 
-/// dirName → sha256 del tar.gz correspondiente.
+/// dirName → sha256 of the corresponding tar.gz.
 const _checksums = <String, String>{
   'macos_arm64':
       '59d7f73d1cb4077ad82fefb0a8d2a506d8c89d61487a7981816dbffe8a3cbe2d',
@@ -31,7 +31,7 @@ String _platformDir() {
   if (Platform.isLinux) {
     return Abi.current() == Abi.linuxArm64 ? 'linux_arm64' : 'linux_x86_64';
   }
-  stderr.writeln('Plataforma no soportada: ${Platform.operatingSystem}');
+  stderr.writeln('Unsupported platform: ${Platform.operatingSystem}');
   exit(1);
 }
 
@@ -45,30 +45,31 @@ Future<void> main() async {
   final tmp = await Directory.systemTemp.createTemp('litert_dart_');
   final tarPath = '${tmp.path}/$archive';
   try {
-    stdout.writeln('Descargando $archive ($_tag)…');
+    stdout.writeln('Downloading $archive ($_tag)…');
     await _download(url, tarPath);
 
-    stdout.writeln('Verificando SHA256…');
+    stdout.writeln('Verifying SHA256…');
     final got = sha256.convert(await File(tarPath).readAsBytes()).toString();
     if (got != sha) {
-      stderr.writeln('SHA256 no coincide:\n  esperado: $sha\n  obtenido: $got');
+      stderr.writeln('SHA256 mismatch:\n  expected: $sha\n  got:      $got');
       exit(1);
     }
 
-    stdout.writeln('Extrayendo a ${dest.path}…');
+    stdout.writeln('Extracting to ${dest.path}…');
     await dest.create(recursive: true);
-    // tar viene en macOS y Linux por defecto.
+    // tar ships with macOS and Linux by default.
     final res = await Process.run('tar', ['-xzf', tarPath, '-C', tmp.path]);
     if (res.exitCode != 0) {
-      stderr.writeln('tar falló: ${res.stderr}');
+      stderr.writeln('tar failed: ${res.stderr}');
       exit(1);
     }
-    // Layout plano o anidado: copiamos todas las libs a native/<dir>/.
+    // Flat or nested layout: copy every library into native/<dir>/.
     var copied = 0;
     await for (final e in tmp.list(recursive: true)) {
       if (e is! File) continue;
       final name = e.uri.pathSegments.last;
-      final isLib = name.endsWith('.dylib') ||
+      final isLib =
+          name.endsWith('.dylib') ||
           name.endsWith('.so') ||
           name.contains('.so.');
       if (!isLib) continue;
@@ -76,10 +77,10 @@ Future<void> main() async {
       copied++;
     }
     if (copied == 0) {
-      stderr.writeln('No se encontraron librerías dentro de $archive.');
+      stderr.writeln('No libraries found inside $archive.');
       exit(1);
     }
-    stdout.writeln('Listo: $copied librerías en ${dest.path}');
+    stdout.writeln('Done: $copied libraries in ${dest.path}');
   } finally {
     await tmp.delete(recursive: true);
   }
@@ -89,7 +90,7 @@ Future<void> _download(String url, String toPath) async {
   final client = HttpClient();
   try {
     var uri = Uri.parse(url);
-    // Seguir redirects (GitHub releases → objects.githubusercontent.com).
+    // Follow redirects (GitHub releases → objects.githubusercontent.com).
     for (var i = 0; i < 6; i++) {
       final req = await client.getUrl(uri);
       req.followRedirects = false;
@@ -105,10 +106,10 @@ Future<void> _download(String url, String toPath) async {
         uri = Uri.parse(loc);
         continue;
       }
-      stderr.writeln('Descarga falló: HTTP ${resp.statusCode} en $uri');
+      stderr.writeln('Download failed: HTTP ${resp.statusCode} at $uri');
       exit(1);
     }
-    stderr.writeln('Demasiados redirects descargando $url');
+    stderr.writeln('Too many redirects downloading $url');
     exit(1);
   } finally {
     client.close();

@@ -1,28 +1,30 @@
-// Ejemplo mínimo de litert_dart: cargar un modelo .litertlm y preguntar.
+// Minimal litert_dart example: load a .litertlm model and ask a question.
 //
-// Antes de correr, bajá los binarios nativos una vez:
+// First download the native binaries once:
 //   dart run litert_dart:fetch_natives
 //
-// Uso:
-//   dart run example/litert_dart_example.dart /ruta/a/modelo.litertlm "Tu pregunta"
+// Usage:
+//   dart run example/litert_dart_example.dart /path/to/model.litertlm "Your question"
 import 'dart:io';
 
 import 'package:litert_dart/litert_dart.dart';
 
 Future<void> main(List<String> args) async {
   if (args.isEmpty) {
-    stderr.writeln('Uso: dart run example/litert_dart_example.dart '
-        '<modelo.litertlm> ["pregunta"]');
+    stderr.writeln(
+      'Usage: dart run example/litert_dart_example.dart '
+      '<model.litertlm> ["question"]',
+    );
     exit(1);
   }
   final modelPath = args[0];
-  final prompt = args.length > 1 ? args[1] : '¿Cuánto es 2 + 2? Responde corto.';
+  final prompt = args.length > 1 ? args[1] : 'What is 2 + 2? Answer briefly.';
 
-  stdout.writeln('Cargando ${modelPath.split('/').last} (CPU)…');
+  stdout.writeln('Loading ${modelPath.split('/').last} (CPU)…');
   final model = await LiteRtModel.load(modelPath);
 
-  stdout.writeln('Pregunta: $prompt');
-  stdout.write('Respuesta: ');
+  stdout.writeln('Question: $prompt');
+  stdout.write('Answer: ');
   await for (final chunk in model.askStream(prompt)) {
     stdout.write(chunk);
   }

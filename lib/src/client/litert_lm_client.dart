@@ -328,13 +328,12 @@ class LiteRtLmFfiClient {
       // against it. StreamProxy exposes a dlopen helper because Dart's
       // DynamicLibrary.open uses RTLD_LOCAL which hides symbols.
       //
-      // Native Assets places .so files in <bundle>/lib/. Dart's
-      // DynamicLibrary.open finds them by basename via Flutter-set RPATH,
-      // but a raw C dlopen via stream_proxy_load_global doesn't see that
-      // path — pass an absolute path so it resolves regardless of
-      // LD_LIBRARY_PATH / RPATH inheritance.
-      final libDir = '${File(Platform.resolvedExecutable).parent.path}/lib';
-      proxyLib = DynamicLibrary.open('libStreamProxy.so');
+      // Pure-Dart load: the .so files live flat in the litert_dart native dir
+      // (populated by `dart run litert_dart:fetch_natives`), not in a Flutter
+      // bundle's lib/. Open them by absolute path so RTLD_GLOBAL preload and
+      // basename dlopen resolve regardless of LD_LIBRARY_PATH / RPATH.
+      final libDir = nativeLibDir();
+      proxyLib = DynamicLibrary.open('$libDir/libStreamProxy.so');
       final loadGlobal = proxyLib
           .lookupFunction<
             Pointer Function(Pointer<Utf8>),
@@ -373,7 +372,7 @@ class LiteRtLmFfiClient {
           throw Exception('Failed to load $fullPath with RTLD_GLOBAL');
         }
       }
-      lib = DynamicLibrary.open('libLiteRtLm.so');
+      lib = DynamicLibrary.open('$libDir/libLiteRtLm.so');
     } else if (Platform.isWindows) {
       // Preload LiteRt.dll first so the WebGPU accelerator and TopK sampler
       // can resolve LiteRt* C API + their own exports through the process
@@ -637,7 +636,9 @@ class LiteRtLmFfiClient {
               )
             : Platform.isMacOS
             ? DynamicLibrary.open('${nativeLibDir()}/libLiteRtLm.dylib')
-            : (Platform.isLinux || Platform.isAndroid)
+            : Platform.isLinux
+            ? DynamicLibrary.open('${nativeLibDir()}/libLiteRtLm.so')
+            : Platform.isAndroid
             ? DynamicLibrary.open('libLiteRtLm.so')
             : DynamicLibrary.open('LiteRtLm.dll');
         gemmaLog(

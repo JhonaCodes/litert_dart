@@ -1,111 +1,117 @@
 # litert_dart
 
-Inferencia **on-device de LLMs en Dart puro** (`dart:ffi`), **sin Flutter**.
-Cargá un modelo LiteRT-LM (`.litertlm`) — Gemma, Qwen, DeepSeek… — y generá
-texto 100% local, sin nube.
+**On-device LLM inference in pure Dart** (`dart:ffi`), **no Flutter**.
+Load a LiteRT-LM model (`.litertlm`) — Gemma, Qwen, DeepSeek… — and generate text
+100% locally, no cloud.
 
 ```dart
 import 'package:litert_dart/litert_dart.dart';
 
-final model = await LiteRtModel.load('/ruta/gemma-4-E2B-it.litertlm');
-print(await model.ask('¿Cuánto es 2 + 2? Responde corto.'));
+final model = await LiteRtModel.load('/path/gemma-4-E2B-it.litertlm');
+print(await model.ask('What is 2 + 2? Answer briefly.'));
 await model.close();
 ```
 
-## Por qué existe
+## Why it exists
 
-`flutter_gemma` es un **plugin de Flutter**: obliga a arrancar el engine de
-Flutter (una ventana) y a empaquetar los binarios dentro de un `.app`. No sirve
-para un `dart run` puro (un CLI, un servidor HTTP, un worker).
+`flutter_gemma` is a **Flutter plugin**: it requires the Flutter engine (a window)
+and bundles the native binaries inside a `.app`. That makes it unusable from a
+plain `dart run` (a CLI, an HTTP server, a worker).
 
-`litert_dart` toma la **capa FFI** (bindings + cliente, derivados de
-`flutter_gemma_litertlm`, MIT) y la corre **sin Flutter**, contra los binarios
-nativos oficiales de LiteRT-LM. Mismo motor, cero Flutter, cero UI.
+`litert_dart` takes the **FFI layer** (bindings + client, derived from
+`flutter_gemma_litertlm`, MIT) and runs it **without Flutter**, against the
+official LiteRT-LM native binaries. Same engine, no Flutter, no UI.
 
-> La inferencia la hace el motor nativo **LiteRT-LM (C++)**. Dart solo orquesta
-> por FFI: no cambia la velocidad de generación.
+> The inference is done by the native **LiteRT-LM (C++) engine**. Dart only
+> orchestrates over FFI — it does not change generation speed.
 
-## Instalación
+## Install
 
-En el `pubspec.yaml` del proyecto que la consume:
+In the consuming project's `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  litert_dart:
-    git:
-      url: https://github.com/JhonaCodes/litert_dart.git
+  litert_dart: ^0.1.0
 ```
 
-Luego, **una vez**, bajá los binarios nativos a tu proyecto:
+Then, **once**, download the native binaries into your project:
 
 ```bash
 dart pub get
-dart run litert_dart:fetch_natives   # → ./native/<plataforma>/
+dart run litert_dart:fetch_natives   # → ./native/<platform>/
 ```
 
-`fetch_natives` descarga el `.tar.gz` de la plataforma desde el release oficial
-(`DenisovAV/flutter_gemma`, `native-v0.13.1-a`), **verifica SHA256** y extrae las
-libs a `./native/<plataforma>/`. No se versionan (van en `.gitignore`).
+`fetch_natives` downloads the platform archive from **this project's own GitHub
+release** (`JhonaCodes/litert_dart`, tag `native-v0.13.1`), **verifies SHA256**,
+and extracts the libraries into `./native/<platform>/`. They are not committed
+(they go in `.gitignore`). Hosting them on our own release means the package does
+not depend on any third party for the binaries.
 
-## Modelos
+## Models
 
-- **Válidos:** archivos `.litertlm` (formato LiteRT-LM). P. ej.
+- **Supported:** `.litertlm` files (LiteRT-LM format), e.g.
   `gemma-4-E2B-it.litertlm`, `Qwen2.5-1.5B-...litertlm`, etc.
-- **NO válidos:** `.gguf` (de llama.cpp/ollama), `.task`/`.bin` (MediaPipe).
+- **Not supported:** `.gguf` (llama.cpp/ollama), `.task`/`.bin` (MediaPipe).
 
 ## API
 
-| Miembro | Qué hace |
+| Member | Description |
 |---|---|
-| `LiteRtModel.load(path, {backend, maxTokens})` | Carga el `.litertlm` en RAM. `backend`: `'cpu'` (default) o `'gpu'`. |
-| `model.ask(prompt) → Future<String>` | Respuesta completa. |
-| `model.askStream(prompt) → Stream<String>` | Respuesta token a token. |
-| `model.close() → Future<void>` | Libera el engine/RAM. |
-| `model.isLoaded` | Estado. |
+| `LiteRtModel.load(path, {backend, maxTokens})` | Load the `.litertlm` into RAM. `backend`: `'cpu'` (default) or `'gpu'`. |
+| `model.ask(prompt) → Future<String>` | Full response. |
+| `model.askStream(prompt) → Stream<String>` | Token-by-token response. |
+| `model.close() → Future<void>` | Release the engine/RAM. |
+| `model.isLoaded` | State. |
 
-Las llamadas se **serializan** (el motor permite una conversación viva a la
-vez). Cada llamada usa conversación fresca (sin arrastrar contexto); para
-memoria conversacional, armá el historial en el prompt.
+Calls are **serialized** (the engine allows one live conversation at a time).
+Each call uses a fresh conversation (no context carried over between prompts);
+for conversational memory, build the history into the prompt yourself.
 
 ## Backend: CPU vs GPU
 
-Por defecto **CPU** (siempre disponible). El **GPU (Metal en macOS)** no carga
-en un proceso Dart puro: LiteRT-LM busca el accelerator como `.framework` en
-`@executable_path/../Frameworks/…`, ruta que solo existe dentro de un `.app` de
-Flutter. Para GPU habría que colocar ese framework en la ruta de búsqueda del
-loader (roadmap).
+Default is **CPU** (always available). The **GPU (Metal on macOS)** backend does
+not load in a pure-Dart process: LiteRT-LM looks up the accelerator as a
+`.framework` under `@executable_path/../Frameworks/…`, a path that only exists
+inside a Flutter `.app`. Enabling GPU would require placing that framework on the
+loader's search path (roadmap).
 
-## Resolución de binarios nativos
+## Native library resolution
 
-`nativeLibDir()` (síncrono) busca en este orden:
+`nativeLibDir()` (synchronous) searches in this order:
 
-1. Env `LITERTLM_LIB_DIR` (gana siempre).
-2. `./native/<plataforma>` — lo que deja `fetch_natives`.
-3. Caché de flutter_gemma (`~/Library/Caches/flutter_gemma/native/…`), si existe.
+1. `LITERTLM_LIB_DIR` env var (always wins).
+2. `./native/<platform>` — what `fetch_natives` populates.
+3. The flutter_gemma cache (`~/Library/Caches/flutter_gemma/native/…`), if present.
 
-Plataformas: `macos_arm64`, `linux_x86_64`, `linux_arm64`.
+Platforms: `macos_arm64`, `linux_x86_64`, `linux_arm64`.
 
-## Logs / ruido
+## Logs / noise
 
-El motor nativo escribe diagnósticos (absl/glog) en **stderr**. `litert_dart`
-NO secuestra tus fd: si molesta, corré con `2>/dev/null` o enrutá stderr a tu
-logger. Nuestros propios logs están apagados por defecto; subilos con
-`LITERT_DART_VERBOSE=1` (o `2`).
+The native engine writes diagnostics (absl/glog) to **stderr**. `litert_dart`
+does NOT hijack your file descriptors: if the noise bothers you, run with
+`2>/dev/null` or route stderr to your logger. Our own logs are off by default;
+raise them with `LITERT_DART_VERBOSE=1` (or `2`).
 
-## Compilar a ejecutable
+## Compiling to an executable
 
 ```bash
-dart compile exe bin/tu_server.dart -o build/tu_server
-LITERTLM_LIB_DIR=/ruta/native/<plataforma> ./build/tu_server
+dart compile exe bin/your_server.dart -o build/your_server
+LITERTLM_LIB_DIR=/path/native/<platform> ./build/your_server
 ```
 
-En AOT no hay resolución por paquete: pasá `LITERTLM_LIB_DIR` apuntando al
-directorio con las libs (o dejá `./native/<plataforma>` junto al binario).
+Under AOT there is no package-relative resolution: pass `LITERTLM_LIB_DIR`
+pointing at the directory with the libraries (or keep `./native/<platform>`
+next to the binary).
 
-## Estado y créditos
+## Status and credits
 
-Estado: **funcional** (verificado con Gemma-4 E2B en macOS arm64, CPU).
-La capa FFI deriva de [`flutter_gemma`](https://github.com/DenisovAV/flutter_gemma)
-(MIT, © Sasha Denisov), adaptada para correr sin Flutter. Ver `LICENSE`.
+Status: **working** (verified with Gemma-4 E2B on macOS arm64, CPU). Linux is
+wired and analyzer-clean; run it on a real Linux host to confirm.
 
-Arquitectura y decisiones: [`doc/architecture.md`](doc/architecture.md).
+The FFI layer is derived from
+[`flutter_gemma`](https://github.com/DenisovAV/flutter_gemma) (MIT, © Sasha
+Denisov), adapted to run without Flutter. The prebuilt native libraries are built
+from LiteRT-LM (Apache-2.0) and re-hosted on this project's releases. See
+[`LICENSE`](LICENSE).
+
+Architecture and decisions: [`doc/architecture.md`](doc/architecture.md).

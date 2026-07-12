@@ -4,6 +4,14 @@ description: >-
   No Flutter. Load a model (Gemma, Qwen, DeepSeek…) and generate text locally.
 version: 0.1.0
 repository: https://github.com/JhonaCodes/litert_dart
+issue_tracker: https://github.com/JhonaCodes/litert_dart/issues
+
+topics:
+  - llm
+  - ffi
+  - gemma
+  - on-device
+  - ai
 
 environment:
   sdk: ^3.12.0

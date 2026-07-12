@@ -2,57 +2,57 @@ import 'package:mutex/mutex.dart';
 
 import 'client/litert_lm_client.dart';
 
-/// Un modelo LiteRT-LM (`.litertlm`) cargado en memoria para inferencia
-/// on-device, 100% local y sin Flutter.
+/// A LiteRT-LM (`.litertlm`) model loaded in memory for on-device inference,
+/// 100% local and without Flutter.
 ///
-/// Ejemplo:
+/// Example:
 /// ```dart
-/// final model = await LiteRtModel.load('/ruta/gemma-4-E2B-it.litertlm');
-/// final answer = await model.ask('¿Cuánto es 2 + 2?');
+/// final model = await LiteRtModel.load('/path/gemma-4-E2B-it.litertlm');
+/// final answer = await model.ask('What is 2 + 2?');
 /// print(answer);
 /// await model.close();
 /// ```
 ///
-/// La inferencia la ejecuta el motor nativo LiteRT-LM (C++) al que se llama por
-/// `dart:ffi`. Este objeto es la fachada: no hace la matemática, solo orquesta.
+/// Inference is done by the native LiteRT-LM (C++) engine, called over
+/// `dart:ffi`. This object is the facade: it does not do the math, it only
+/// orchestrates.
 ///
-/// **Concurrencia:** el motor permite una sola conversación viva a la vez, así
-/// que las llamadas a [ask]/[askStream] se serializan con un mutex interno.
-/// Cada llamada usa una conversación fresca (sin arrastrar contexto entre
-/// preguntas). Para memoria conversacional, gestioná el historial vos mismo en
-/// el prompt.
+/// **Concurrency:** the engine allows a single live conversation at a time, so
+/// calls to [ask]/[askStream] are serialized with an internal mutex. Each call
+/// uses a fresh conversation (no context carried over between prompts). For
+/// conversational memory, build the history into the prompt yourself.
 class LiteRtModel {
   LiteRtModel._(this._client, this.modelPath, this.backend, this.maxTokens);
 
   final LiteRtLmFfiClient _client;
 
-  /// Ruta absoluta del `.litertlm` cargado.
+  /// Absolute path of the loaded `.litertlm` file.
   final String modelPath;
 
-  /// Backend de cómputo: `'cpu'` (por defecto, siempre disponible) o `'gpu'`.
+  /// Compute backend: `'cpu'` (default, always available) or `'gpu'`.
   final String backend;
 
-  /// Ventana de contexto (tokens) con la que se creó el engine.
+  /// Context window (tokens) the engine was created with.
   final int maxTokens;
 
   final Mutex _lock = Mutex();
   bool _closed = false;
 
-  /// true si el modelo sigue cargado y utilizable.
+  /// Whether the model is still loaded and usable.
   bool get isLoaded => !_closed;
 
-  /// Carga un modelo `.litertlm` en memoria y devuelve la instancia lista.
+  /// Loads a `.litertlm` model into memory and returns the ready instance.
   ///
-  /// - [modelPath]: ruta absoluta al archivo `.litertlm`.
-  /// - [backend]: `'cpu'` (default) o `'gpu'`. En procesos Dart puros el GPU
-  ///   (Metal en macOS) suele no cargar porque LiteRT-LM busca el accelerator
-  ///   como `.framework`; usá `'cpu'` salvo que tengas el framework en la ruta
-  ///   de búsqueda del loader.
-  /// - [maxTokens]: tamaño de la ventana de contexto (KV-cache).
+  /// - [modelPath]: absolute path to the `.litertlm` file.
+  /// - [backend]: `'cpu'` (default) or `'gpu'`. In pure-Dart processes the GPU
+  ///   backend (Metal on macOS) usually fails to load because LiteRT-LM looks
+  ///   up the accelerator as a `.framework`; use `'cpu'` unless you have that
+  ///   framework on the loader's search path.
+  /// - [maxTokens]: context window size (KV cache).
   ///
-  /// Los binarios nativos se resuelven vía `LITERTLM_LIB_DIR`, `./native/<plataforma>`
-  /// o la caché de flutter_gemma (ver README). Lanza si el engine no se puede
-  /// crear (modelo inválido, binarios ausentes, backend no disponible).
+  /// Native binaries are resolved via `LITERTLM_LIB_DIR`, `./native/<platform>`
+  /// or the flutter_gemma cache (see README). Throws if the engine cannot be
+  /// created (invalid model, missing binaries, unavailable backend).
   static Future<LiteRtModel> load(
     String modelPath, {
     String backend = 'cpu',
@@ -67,7 +67,7 @@ class LiteRtModel {
     return LiteRtModel._(client, modelPath, backend, maxTokens);
   }
 
-  /// Responde [prompt] y devuelve el texto completo (concatena el stream).
+  /// Answers [prompt] and returns the full text (concatenates the stream).
   Future<String> ask(String prompt) async {
     final buffer = StringBuffer();
     await for (final chunk in askStream(prompt)) {
@@ -76,11 +76,11 @@ class LiteRtModel {
     return buffer.toString().trim();
   }
 
-  /// Responde [prompt] emitiendo el texto token a token, a medida que se genera.
-  /// Serializado con las demás llamadas (una conversación viva a la vez).
+  /// Answers [prompt] emitting the text token by token, as it is generated.
+  /// Serialized with the other calls (one live conversation at a time).
   Stream<String> askStream(String prompt) async* {
     if (_closed) {
-      throw StateError('LiteRtModel ya fue cerrado.');
+      throw StateError('LiteRtModel has already been closed.');
     }
     await _lock.acquire();
     try {
@@ -91,7 +91,7 @@ class LiteRtModel {
     }
   }
 
-  /// Libera el engine y la memoria del modelo. Tras esto el objeto no se usa más.
+  /// Releases the engine and the model's memory. After this the object is unusable.
   Future<void> close() async {
     if (_closed) return;
     _closed = true;

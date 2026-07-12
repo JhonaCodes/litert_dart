@@ -1,13 +1,13 @@
-/// Inferencia on-device de modelos LiteRT-LM (`.litertlm`) en Dart puro, por
-/// `dart:ffi`, sin Flutter.
+/// On-device inference of LiteRT-LM (`.litertlm`) models in pure Dart, over
+/// `dart:ffi`, without Flutter.
 ///
-/// Punto de entrada: [LiteRtModel].
+/// Entry point: [LiteRtModel].
 ///
 /// ```dart
 /// import 'package:litert_dart/litert_dart.dart';
 ///
-/// final model = await LiteRtModel.load('/ruta/modelo.litertlm');
-/// print(await model.ask('Hola, ¿cómo estás?'));
+/// final model = await LiteRtModel.load('/path/model.litertlm');
+/// print(await model.ask('Hello, how are you?'));
 /// await model.close();
 /// ```
 library;

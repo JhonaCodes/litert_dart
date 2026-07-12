@@ -1,69 +1,68 @@
-# Arquitectura de litert_dart
+# litert_dart architecture
 
-## Idea central
+## Core idea
 
-La inferencia NO la hace Dart: la hace el motor nativo **LiteRT-LM (C++)**. Dart
-solo llama a su API C (`engine.h`) por `dart:ffi` y sirve el resultado. Cambiar
-de lenguaje (Dart/Rust) no cambia la velocidad de generación — solo cambia la
-capa de orquestación.
+Inference is NOT done by Dart: it is done by the native **LiteRT-LM (C++)**
+engine. Dart only calls its C API (`engine.h`) over `dart:ffi` and serves the
+result. Switching languages (Dart/Rust) does not change generation speed — it
+only changes the orchestration layer.
 
 ```
-tu app / API  ──►  LiteRtModel (fachada Dart)
-                      │
-                      ▼
-             LiteRtLmFfiClient (dart:ffi)
-                      │  llamadas a la C API
-                      ▼
-        libLiteRtLm.dylib / .so   (motor LiteRT-LM, C++)
+your app / API  ──►  LiteRtModel (Dart facade)
+                       │
+                       ▼
+              LiteRtLmFfiClient (dart:ffi)
+                       │  C API calls
+                       ▼
+        libLiteRtLm.dylib / .so   (LiteRT-LM engine, C++)
              + libGemmaModelConstraintProvider
-             + libStreamProxy   (redirección stderr, carga RTLD_GLOBAL)
-             + libLiteRtMetalAccelerator (GPU macOS, opcional)
+             + libStreamProxy   (stderr redirect, RTLD_GLOBAL loading)
+             + libLiteRtMetalAccelerator (macOS GPU, optional)
 ```
 
-## Capas
+## Layers
 
-| Capa | Archivo | Origen |
+| Layer | File | Origin |
 |---|---|---|
-| Fachada pública | `lib/src/litert_model.dart` | Propio (JhonaCodes) |
-| Resolución de binarios | `lib/src/native_libs.dart` | Propio |
-| Fetcher de binarios | `bin/fetch_natives.dart` | Propio |
-| Binding C (FFI) | `lib/src/client/litert_lm_bindings.dart` | Derivado de flutter_gemma (MIT) |
-| Cliente LiteRT-LM | `lib/src/client/litert_lm_client.dart` | Derivado (con parches) |
-| Parser de chunks | `lib/src/client/sdk_text_extractor.dart` | Derivado |
-| Shims | `lib/src/client/shims.dart`, `gemma_log.dart` | Propio (stubs de símbolos Flutter) |
+| Public facade | `lib/src/litert_model.dart` | Ours (JhonaCodes) |
+| Native lib resolution | `lib/src/native_libs.dart` | Ours |
+| Native lib fetcher | `bin/fetch_natives.dart` | Ours |
+| C binding (FFI) | `lib/src/client/litert_lm_bindings.dart` | Derived from flutter_gemma (MIT) |
+| LiteRT-LM client | `lib/src/client/litert_lm_client.dart` | Derived (patched) |
+| Chunk parser | `lib/src/client/sdk_text_extractor.dart` | Derived |
+| Shims | `lib/src/client/shims.dart`, `gemma_log.dart` | Ours (Flutter symbol stubs) |
 
-## Decisiones clave
+## Key decisions
 
-**Sin Flutter.** `flutter_gemma` es un plugin: arrastra el engine de Flutter y
-empaqueta las libs en un `.app`. Reusamos solo su capa FFI y stubeamos los pocos
-símbolos de Flutter que tocaba (`debugPrint`, `kDebugMode`, `MethodChannel`,
-`SessionMetrics`) en `shims.dart`.
+**No Flutter.** `flutter_gemma` is a plugin: it drags in the Flutter engine and
+bundles the libraries in a `.app`. We reuse only its FFI layer and stub the few
+Flutter symbols it touched (`debugPrint`, `kDebugMode`, `MethodChannel`,
+`SessionMetrics`) in `shims.dart`.
 
-**Carga de dylibs (macOS).** Fuera de un `.app`, los dylibs viven planos en un
-directorio. `libLiteRtLm` depende (por `@rpath`) de
-`libGemmaModelConstraintProvider` y hace `dlopen` por basename del Metal
-accelerator. Los precargamos con `RTLD_GLOBAL` vía `stream_proxy_load_global`
-(de `libStreamProxy`) por ruta absoluta, para que dyld resuelva por install-name.
+**Dylib loading (macOS).** Outside a `.app`, the dylibs live flat in a directory.
+`libLiteRtLm` depends (via `@rpath`) on `libGemmaModelConstraintProvider` and
+`dlopen`s the Metal accelerator by basename. We preload them with `RTLD_GLOBAL`
+via `stream_proxy_load_global` (from `libStreamProxy`) by absolute path, so dyld
+resolves them by install-name. Linux mirrors this with the `.so` set.
 
-**Binarios propios.** No dependemos de la caché de flutter_gemma:
-`fetch_natives` baja el `.tar.gz` del release oficial (SHA256-verificado) a
-`./native/<plataforma>`. `nativeLibDir()` resuelve: env `LITERTLM_LIB_DIR` →
-`./native/<plataforma>` → caché flutter_gemma (fallback dev).
+**Our own binaries.** We do not depend on any third party for the binaries:
+`fetch_natives` downloads the `.tar.gz` from this project's own SHA256-verified
+release into `./native/<platform>`. `nativeLibDir()` resolves: env
+`LITERTLM_LIB_DIR` → `./native/<platform>` → flutter_gemma cache (dev fallback).
 
-**No secuestrar fd.** El motor escribe glog/absl a stderr. NO lo redirigimos (el
-redirect nativo capturaba también el stdout del consumidor). El consumidor
-decide (`2>/dev/null` o su logger).
+**Do not hijack fds.** The engine writes glog/absl to stderr. We do NOT redirect
+it (the native redirect also captured the consumer's stdout). The consumer
+decides (`2>/dev/null` or their logger).
 
-**Serialización.** El engine permite una conversación viva a la vez (upstream
-LiteRT-LM #966). `LiteRtModel` serializa las llamadas con un `Mutex` y usa
-conversación fresca por pregunta.
+**Serialization.** The engine allows one live conversation at a time (upstream
+LiteRT-LM #966). `LiteRtModel` serializes calls with a `Mutex` and uses a fresh
+conversation per prompt.
 
-## Pendiente / roadmap
+## Roadmap
 
-- **GPU (Metal)**: LiteRT-LM busca el accelerator como `.framework` en
-  `@executable_path/../Frameworks/…` (solo existe en un `.app`). Habría que
-  colocar/renombrar el framework en la ruta de búsqueda para habilitar GPU.
-- **Linux**: verificado el diseño; falta correr en server real (setear
-  `LITERTLM_LIB_DIR` o poblar `./native/linux_x86_64`).
-- **Adelgazar el cliente**: hoy trae features que no exponemos (multimodal,
-  tools, embeddings, virtual-sessions). Se puede recortar sin cambiar la API.
+- **GPU (Metal)**: LiteRT-LM looks up the accelerator as a `.framework` under
+  `@executable_path/../Frameworks/…` (only exists inside a `.app`). We'd need to
+  place/rename the framework on the search path to enable GPU.
+- **Linux**: wired and analyzer-clean; run on a real Linux host to confirm.
+- **Trim the client**: it still carries features we don't expose (multimodal,
+  tools, embeddings, virtual sessions). Can be trimmed without changing the API.

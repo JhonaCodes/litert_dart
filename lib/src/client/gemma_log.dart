@@ -5,9 +5,9 @@ import 'shims.dart' show kDebugMode;
 /// Verbosity for the vendored LiteRT-LM client's internal logs.
 enum GemmaLogLevel { none, info, verbose }
 
-/// Nivel de log de litert_dart. Por defecto `none` (silencio): la librería no
-/// escupe nada a la consola. Subilo con la env `LITERT_DART_VERBOSE`
-/// (`1`/`info` → info, `2`/`verbose` → verbose) para diagnosticar.
+/// litert_dart log level. Defaults to `none` (silent): the library prints
+/// nothing to the console. Raise it with the `LITERT_DART_VERBOSE` env var
+/// (`1`/`info` → info, `2`/`verbose` → verbose) for diagnostics.
 GemmaLogLevel gemmaLogLevel = _initialLevel();
 
 GemmaLogLevel _initialLevel() {

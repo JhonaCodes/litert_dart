@@ -4,15 +4,15 @@ library;
 
 export 'dart:typed_data' show Uint8List;
 
-/// `false`: NO redirigimos los fd del proceso. El motor nativo LiteRT-LM
-/// escribe sus diagnósticos (absl/glog) en el **stderr** del consumidor —
-/// idiomático: una librería no secuestra stdout/stderr. Si el ruido molesta,
-/// el consumidor corre con `2>/dev/null` o lo enruta a su logger. Nuestros
-/// propios logs se apagan aparte con `gemmaLogLevel = none`.
+/// `false`: we do NOT redirect the process's file descriptors. The native
+/// LiteRT-LM engine writes its diagnostics (absl/glog) to the consumer's
+/// **stderr** — idiomatic: a library must not hijack stdout/stderr. If the noise
+/// bothers you, run with `2>/dev/null` or route stderr to your logger. Our own
+/// logs are silenced separately via `gemmaLogLevel = none`.
 ///
-/// (El redirect del cliente vendorizado a un archivo temporal se activaría con
-/// `true`, pero además captura el stdout del proceso — inservible para una lib
-/// que devuelve datos por stdout.)
+/// (The vendored client's redirect to a temp file would activate with `true`,
+/// but it also captures the process's stdout — unusable for a library that
+/// returns data over stdout.)
 const bool kDebugMode = false;
 
 /// Flutter's `debugPrint` → plain stdout here.
