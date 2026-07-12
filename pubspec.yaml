@@ -2,7 +2,7 @@ name: litert_dart
 description: >-
   On-device LiteRT-LM (.litertlm) LLM inference for pure Dart via dart:ffi.
   No Flutter. Load a model (Gemma, Qwen, DeepSeek…) and generate text locally.
-version: 0.1.1
+version: 0.2.0
 repository: https://github.com/JhonaCodes/litert_dart
 issue_tracker: https://github.com/JhonaCodes/litert_dart/issues
 

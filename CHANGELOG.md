@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Vision support: `load(..., enableVision: true)` + `ask(prompt, images: [...])`
+  for multimodal models (e.g. Gemma-4). Image analysis works on CPU (slow).
+
 ## 0.1.1
 
 - `ask`/`askStream` accept a `think` flag to enable the model's thinking mode

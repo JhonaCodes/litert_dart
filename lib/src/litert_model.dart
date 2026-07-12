@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:mutex/mutex.dart';
 
 import 'client/litert_lm_client.dart';
@@ -49,6 +51,10 @@ class LiteRtModel {
   ///   up the accelerator as a `.framework`; use `'cpu'` unless you have that
   ///   framework on the loader's search path.
   /// - [maxTokens]: context window size (KV cache).
+  /// - [enableVision]: create the engine with image support (only for
+  ///   multimodal models like Gemma-4). Required to pass images to [ask]. Adds
+  ///   overhead; on CPU, image analysis is slow.
+  /// - [maxImages]: max images per request when [enableVision] is true.
   ///
   /// Native binaries are resolved via `LITERTLM_LIB_DIR`, `./native/<platform>`
   /// or the flutter_gemma cache (see README). Throws if the engine cannot be
@@ -57,12 +63,16 @@ class LiteRtModel {
     String modelPath, {
     String backend = 'cpu',
     int maxTokens = 2048,
+    bool enableVision = false,
+    int maxImages = 1,
   }) async {
     final client = LiteRtLmFfiClient();
     await client.initialize(
       modelPath: modelPath,
       backend: backend,
       maxTokens: maxTokens,
+      enableVision: enableVision,
+      maxNumImages: enableVision ? maxImages : 0,
     );
     return LiteRtModel._(client, modelPath, backend, maxTokens);
   }
@@ -72,9 +82,13 @@ class LiteRtModel {
   /// When [think] is true, the model reasons before answering; the reasoning is
   /// emitted wrapped in `<|channel>thought\n…<channel|>` markers before the
   /// answer (models that support a thinking mode, e.g. Gemma-4).
-  Future<String> ask(String prompt, {bool think = false}) async {
+  Future<String> ask(
+    String prompt, {
+    bool think = false,
+    List<Uint8List>? images,
+  }) async {
     final buffer = StringBuffer();
-    await for (final chunk in askStream(prompt, think: think)) {
+    await for (final chunk in askStream(prompt, think: think, images: images)) {
       buffer.write(chunk);
     }
     return buffer.toString().trim();
@@ -85,14 +99,18 @@ class LiteRtModel {
   ///
   /// When [think] is true, thinking chunks are emitted wrapped in
   /// `<|channel>thought\n…<channel|>` markers before the answer.
-  Stream<String> askStream(String prompt, {bool think = false}) async* {
+  Stream<String> askStream(
+    String prompt, {
+    bool think = false,
+    List<Uint8List>? images,
+  }) async* {
     if (_closed) {
       throw StateError('LiteRtModel has already been closed.');
     }
     await _lock.acquire();
     try {
       _client.createConversation();
-      yield* _client.chat(prompt, enableThinking: think);
+      yield* _client.chat(prompt, enableThinking: think, imageBytes: images);
     } finally {
       _lock.release();
     }
