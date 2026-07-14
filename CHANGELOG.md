@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- `ask`/`askStream` accept an optional `maxOutputTokens` to cap the answer
+  length per call (stops a single prompt from consuming the whole context).
+  Plumbed through the legacy conversation into the native session config.
+
 ## 0.2.0
 
 - Vision support: `load(..., enableVision: true)` + `ask(prompt, images: [...])`

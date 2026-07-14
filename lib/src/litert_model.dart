@@ -82,13 +82,23 @@ class LiteRtModel {
   /// When [think] is true, the model reasons before answering; the reasoning is
   /// emitted wrapped in `<|channel>thought\n…<channel|>` markers before the
   /// answer (models that support a thinking mode, e.g. Gemma-4).
+  /// [maxOutputTokens] caps how many tokens the answer may use (the reply is
+  /// cut once reached). Null = no per-call cap (bounded only by the context
+  /// window the model was loaded with). Useful to stop a single prompt from
+  /// consuming the whole context.
   Future<String> ask(
     String prompt, {
     bool think = false,
     List<Uint8List>? images,
+    int? maxOutputTokens,
   }) async {
     final buffer = StringBuffer();
-    await for (final chunk in askStream(prompt, think: think, images: images)) {
+    await for (final chunk in askStream(
+      prompt,
+      think: think,
+      images: images,
+      maxOutputTokens: maxOutputTokens,
+    )) {
       buffer.write(chunk);
     }
     return buffer.toString().trim();
@@ -103,13 +113,14 @@ class LiteRtModel {
     String prompt, {
     bool think = false,
     List<Uint8List>? images,
+    int? maxOutputTokens,
   }) async* {
     if (_closed) {
       throw StateError('LiteRtModel has already been closed.');
     }
     await _lock.acquire();
     try {
-      _client.createConversation();
+      _client.createConversation(maxOutputTokens: maxOutputTokens);
       yield* _client.chat(prompt, enableThinking: think, imageBytes: images);
     } finally {
       _lock.release();
