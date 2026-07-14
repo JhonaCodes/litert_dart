@@ -870,6 +870,7 @@ class LiteRtLmFfiClient {
     int topK = 40,
     double? topP,
     int seed = 1,
+    int? maxOutputTokens,
   }) {
     _legacyHandle?.close();
     _legacyHandle = createConversationHandle(
@@ -879,6 +880,7 @@ class LiteRtLmFfiClient {
       topK: topK,
       topP: topP,
       seed: seed,
+      maxOutputTokens: maxOutputTokens,
     );
   }
 
