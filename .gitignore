@@ -15,3 +15,4 @@ native/*/
 
 # Dart coverage artifact
 *.profraw
+.idea/
