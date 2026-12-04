@@ -5,6 +5,11 @@
 - `ask`/`askStream` accept an optional `maxOutputTokens` to cap the answer
   length per call (stops a single prompt from consuming the whole context).
   Plumbed through the legacy conversation into the native session config.
+- `LICENSE` is the plain MIT text again (both copyright holders kept), so
+  pub.dev recognizes it; the note on the vendored `flutter_gemma` FFI layer and
+  the prebuilt LiteRT-LM binaries moved to `NOTICE`.
+- Requires Dart `^3.14.0`. `lints ^6.1.0`, `test ^1.33.0`; code formatted with
+  the current `dart format` style.
 
 ## 0.2.0
 

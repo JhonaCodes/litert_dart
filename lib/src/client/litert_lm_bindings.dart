@@ -2017,19 +2017,17 @@ final class LiteRtLmInputData extends ffi.Struct {
   external int size;
 }
 
-typedef LiteRtLmStreamCallbackFunction =
-    ffi.Void Function(
-      ffi.Pointer<ffi.Void> callback_data,
-      ffi.Pointer<ffi.Char> chunk,
-      ffi.Bool is_final,
-      ffi.Pointer<ffi.Char> error_msg,
-    );
-typedef DartLiteRtLmStreamCallbackFunction =
-    void Function(
-      ffi.Pointer<ffi.Void> callback_data,
-      ffi.Pointer<ffi.Char> chunk,
-      bool is_final,
-      ffi.Pointer<ffi.Char> error_msg,
-    );
+typedef LiteRtLmStreamCallbackFunction = ffi.Void Function(
+  ffi.Pointer<ffi.Void> callback_data,
+  ffi.Pointer<ffi.Char> chunk,
+  ffi.Bool is_final,
+  ffi.Pointer<ffi.Char> error_msg,
+);
+typedef DartLiteRtLmStreamCallbackFunction = void Function(
+  ffi.Pointer<ffi.Void> callback_data,
+  ffi.Pointer<ffi.Char> chunk,
+  bool is_final,
+  ffi.Pointer<ffi.Char> error_msg,
+);
 typedef LiteRtLmStreamCallback =
     ffi.Pointer<ffi.NativeFunction<LiteRtLmStreamCallbackFunction>>;

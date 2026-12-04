@@ -1,6 +1,7 @@
 // Vision test: load a multimodal model and describe an image.
 // Usage: dart run example/vision.dart <model.litertlm> <image> ["prompt"]
 import 'dart:io';
+
 import 'package:litert_dart/litert_dart.dart';
 
 Future<void> main(List<String> args) async {

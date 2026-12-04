@@ -14,28 +14,25 @@ import 'sdk_text_extractor.dart';
 import 'litert_lm_bindings.dart';
 
 /// Callback typedef with Uint8 for bool (C _Bool = 1 byte)
-typedef _StreamCallbackNative =
-    Void Function(
-      Pointer<Void> callbackData,
-      Pointer<Char> chunk,
-      Uint8 isFinal,
-      Pointer<Char> errorMsg,
-    );
+typedef _StreamCallbackNative = Void Function(
+  Pointer<Void> callbackData,
+  Pointer<Char> chunk,
+  Uint8 isFinal,
+  Pointer<Char> errorMsg,
+);
 
 /// stream_proxy_create: creates a proxy that strdup's strings before
 /// forwarding to the Dart callback (prevents use-after-free).
-typedef _ProxyCreateNative =
-    Pointer<Void> Function(
-      Pointer<NativeFunction<_StreamCallbackNative>> dartCallback,
-      Pointer<Void> dartData,
-      Pointer<Pointer<NativeFunction<_StreamCallbackNative>>> outProxyFn,
-    );
-typedef _ProxyCreateDart =
-    Pointer<Void> Function(
-      Pointer<NativeFunction<_StreamCallbackNative>> dartCallback,
-      Pointer<Void> dartData,
-      Pointer<Pointer<NativeFunction<_StreamCallbackNative>>> outProxyFn,
-    );
+typedef _ProxyCreateNative = Pointer<Void> Function(
+  Pointer<NativeFunction<_StreamCallbackNative>> dartCallback,
+  Pointer<Void> dartData,
+  Pointer<Pointer<NativeFunction<_StreamCallbackNative>>> outProxyFn,
+);
+typedef _ProxyCreateDart = Pointer<Void> Function(
+  Pointer<NativeFunction<_StreamCallbackNative>> dartCallback,
+  Pointer<Void> dartData,
+  Pointer<Pointer<NativeFunction<_StreamCallbackNative>>> outProxyFn,
+);
 
 /// Free a strdup'd string from the proxy callback.
 typedef _ProxyFreeStringNative = Void Function(Pointer<Char> str);
