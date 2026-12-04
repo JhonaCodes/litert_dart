@@ -7,36 +7,25 @@ import 'dart:isolate';
 import 'package:ffi/ffi.dart';
 import 'package:mutex/mutex.dart';
 
-import '../native_libs.dart';
 import 'shims.dart';
 import 'gemma_log.dart';
 import 'sdk_text_extractor.dart';
 import 'litert_lm_bindings.dart';
+import 'stream_proxy_bindings.dart';
 
-/// Callback typedef with Uint8 for bool (C _Bool = 1 byte)
-typedef _StreamCallbackNative = Void Function(
-  Pointer<Void> callbackData,
-  Pointer<Char> chunk,
-  Uint8 isFinal,
-  Pointer<Char> errorMsg,
-);
+/// Throws if [status] is not `kLiteRtLmStatusOk`, with LiteRT-LM's last error
+/// message when it has one.
+void _check(int status, String what) {
+  if (status == LiteRtLmStatusCode.kLiteRtLmStatusOk) return;
+  throw Exception('$what failed (status $status)${_lastError()}');
+}
 
-/// stream_proxy_create: creates a proxy that strdup's strings before
-/// forwarding to the Dart callback (prevents use-after-free).
-typedef _ProxyCreateNative = Pointer<Void> Function(
-  Pointer<NativeFunction<_StreamCallbackNative>> dartCallback,
-  Pointer<Void> dartData,
-  Pointer<Pointer<NativeFunction<_StreamCallbackNative>>> outProxyFn,
-);
-typedef _ProxyCreateDart = Pointer<Void> Function(
-  Pointer<NativeFunction<_StreamCallbackNative>> dartCallback,
-  Pointer<Void> dartData,
-  Pointer<Pointer<NativeFunction<_StreamCallbackNative>>> outProxyFn,
-);
-
-/// Free a strdup'd string from the proxy callback.
-typedef _ProxyFreeStringNative = Void Function(Pointer<Char> str);
-typedef _ProxyFreeStringDart = void Function(Pointer<Char> str);
+String _lastError() {
+  final msg = litert_lm_get_last_error_message();
+  if (msg == nullptr) return '';
+  final text = msg.cast<Utf8>().toDartString();
+  return text.isEmpty ? '' : ': $text';
+}
 
 /// Per-conversation operations a session needs from the FFI layer.
 ///
@@ -180,13 +169,10 @@ class LiteRtLmConversationHandle implements ConversationHandle {
 /// [sendMessageStreamRaw], etc.) route through an internal
 /// [_legacyHandle] for backward compatibility.
 class LiteRtLmFfiClient {
-  LiteRtLmBindings? _bindings;
-  // Holding a reference prevents the proxy DynamicLibrary from being GC'd
-  // while function pointers obtained via lookupFunction are still in use.
-  // ignore: unused_field
-  DynamicLibrary? _proxyLib;
-  _ProxyCreateDart? _proxyCreate;
-  _ProxyFreeStringDart? _proxyFreeString;
+  /// Whether [_ensureBindings] checked the native libraries. The bindings are
+  /// `@Native` functions resolved from the package's code assets, so there is
+  /// nothing to load by hand.
+  bool _bindingsReady = false;
   Pointer<LiteRtLmEngine>? _engine;
   bool _isInitialized = false;
   String? _nativeLogPath;
@@ -226,6 +212,9 @@ class LiteRtLmFfiClient {
   ///
   /// Truncates the log file after reading so subsequent dumps only show new
   /// output — otherwise every dump would re-print everything since app start.
+  ///
+  /// litert_dart never redirects stderr (see `kDebugMode` in shims.dart), so
+  /// [_nativeLogPath] stays null and this is a no-op.
   void dumpNativeLog() => _dumpNativeLog();
 
   void _dumpNativeLog() {
@@ -266,230 +255,73 @@ class LiteRtLmFfiClient {
   bool get isInitialized => _isInitialized;
 
   /// Path to the redirected native stderr log (LiteRT-LM absl/glog output).
-  /// Set after [_ensureBindings] runs the stderr redirect; null on platforms
-  /// where redirection isn't wired (currently it works on macOS + iOS).
+  /// Always null in litert_dart, which leaves stderr alone.
   String? get nativeLogPath => _nativeLogPath;
 
-  /// Load the native library and create bindings.
+  /// Checks that the native libraries bundled by the build hook are usable.
+  ///
+  /// The `@Native` bindings resolve LiteRT-LM and the stream proxy from the
+  /// code assets that hook/build.dart adds (see "Native libraries" in the
+  /// README), so no paths are involved. This only verifies that the loaded
+  /// LiteRT-LM speaks a compatible C API version, which matters in the
+  /// `system` and `local` build modes where the library comes from the user.
   void _ensureBindings() {
-    if (_bindings != null) return;
+    if (_bindingsReady) return;
 
     final loadSw = Stopwatch()..start();
-    gemmaLog('[LiteRtLmFfi] Loading native libraries...');
-    final DynamicLibrary lib;
-    final DynamicLibrary proxyLib;
-    if (Platform.isIOS) {
-      // On iOS, Native Assets bundles dylibs in Frameworks/ inside Runner.app.
-      // The host app's Xcode project must also copy raw lib*.dylib files
-      // alongside the .framework bundles (see "Setup LiteRT-LM iOS" build
-      // phase in example/ios/Runner.xcodeproj/project.pbxproj) — needed
-      // because gpu_registry.cc uses relative-basename dlopen which iOS
-      // dyld 4 cannot resolve from .framework names alone.
-      lib = DynamicLibrary.open(
-        '@executable_path/Frameworks/LiteRtLm.framework/LiteRtLm',
-      );
-      proxyLib = DynamicLibrary.open(
-        '@executable_path/Frameworks/StreamProxy.framework/StreamProxy',
-      );
-    } else if (Platform.isMacOS) {
-      // Pure-Dart load: dylibs live flat in the flutter_gemma cache (not in a
-      // .app framework bundle), so open by absolute path and preload
-      // libLiteRtLm's siblings with RTLD_GLOBAL via StreamProxy so its
-      // @rpath dependency (constraint provider) and basename dlopen of the
-      // Metal accelerator resolve against the already-loaded modules table.
-      final libDir = nativeLibDir();
-      proxyLib = DynamicLibrary.open('$libDir/libStreamProxy.dylib');
-      final loadGlobal = proxyLib
-          .lookupFunction<
-            Pointer Function(Pointer<Utf8>),
-            Pointer Function(Pointer<Utf8>)
-          >('stream_proxy_load_global');
-      for (final name in const [
-        'libGemmaModelConstraintProvider.dylib',
-        'libLiteRtMetalAccelerator.dylib',
-        'libLiteRtLm.dylib',
-      ]) {
-        final fullPath = '$libDir/$name';
-        final pathPtr = fullPath.toNativeUtf8();
-        final handle = loadGlobal(pathPtr);
-        calloc.free(pathPtr);
-        if (handle == nullptr) {
-          throw Exception('Failed to load $fullPath with RTLD_GLOBAL');
-        }
-      }
-      lib = DynamicLibrary.open('$libDir/libLiteRtLm.dylib');
-    } else if (Platform.isLinux) {
-      // Load order matters: libLiteRt.so must be loaded first with
-      // RTLD_GLOBAL so libLiteRtLm.so (built with litert_link_capi_so=true)
-      // and the WebGPU accelerator can resolve LiteRt* C API symbols
-      // against it. StreamProxy exposes a dlopen helper because Dart's
-      // DynamicLibrary.open uses RTLD_LOCAL which hides symbols.
-      //
-      // Pure-Dart load: the .so files live flat in the litert_dart native dir
-      // (populated by `dart run litert_dart:fetch_natives`), not in a Flutter
-      // bundle's lib/. Open them by absolute path so RTLD_GLOBAL preload and
-      // basename dlopen resolve regardless of LD_LIBRARY_PATH / RPATH.
-      final libDir = nativeLibDir();
-      proxyLib = DynamicLibrary.open('$libDir/libStreamProxy.so');
-      final loadGlobal = proxyLib
-          .lookupFunction<
-            Pointer Function(Pointer<Utf8>),
-            Pointer Function(Pointer<Utf8>)
-          >('stream_proxy_load_global');
-      // Preload sequence:
-      // - libLiteRt.so first (provides LiteRt C API used by the WebGPU
-      //   accelerator at registration)
-      // - libGemmaModelConstraintProvider.so (libLiteRtLm.so has a
-      //   SONAME-level dependency on it)
-      // - libLiteRtWebGpuAccelerator.so so gpu_registry.cc:162 can find it
-      //   via the loader's already-loaded modules table when it does
-      //   basename-only dlopen
-      // - libLiteRtLm.so itself
-      //
-      // libLiteRtTopKWebGpuSampler.so is intentionally NOT preloaded:
-      // its Create() holds a process-static wgpu::Instance and rejects
-      // any second engine_create with `wgpu::Instance already set`,
-      // making model swap and multi-session tests impossible. With the
-      // sampler not preloaded, sampler_factory.cc:443's dlopen returns
-      // Unavailable and the factory falls back to the static / CPU
-      // sampler chain — inference itself still runs on the GPU
-      // accelerator, only the per-token argmax happens on CPU
-      // (negligible perf hit, ~1-5ms/token).
-      for (final name in const [
-        'libLiteRt.so',
-        'libGemmaModelConstraintProvider.so',
-        'libLiteRtWebGpuAccelerator.so',
-        'libLiteRtLm.so',
-      ]) {
-        final fullPath = '$libDir/$name';
-        final pathPtr = fullPath.toNativeUtf8();
-        final handle = loadGlobal(pathPtr);
-        calloc.free(pathPtr);
-        if (handle == nullptr) {
-          throw Exception('Failed to load $fullPath with RTLD_GLOBAL');
-        }
-      }
-      lib = DynamicLibrary.open('$libDir/libLiteRtLm.so');
-    } else if (Platform.isWindows) {
-      // Preload LiteRt.dll first so the WebGPU accelerator and TopK sampler
-      // can resolve LiteRt* C API + their own exports through the process
-      // module list before sampler_factory does its LoadLibrary lookup
-      // (mirrors the Linux/Android RTLD_GLOBAL pattern).
-      proxyLib = DynamicLibrary.open('StreamProxy.dll');
-      final loadGlobal = proxyLib
-          .lookupFunction<
-            Pointer Function(Pointer<Utf8>),
-            Pointer Function(Pointer<Utf8>)
-          >('stream_proxy_load_global');
-      for (final name in const [
-        'LiteRt.dll',
-        'libLiteRtTopKWebGpuSampler.dll',
-        'libLiteRtWebGpuAccelerator.dll',
-        'LiteRtLm.dll',
-      ]) {
-        final pathPtr = name.toNativeUtf8();
-        final handle = loadGlobal(pathPtr);
-        calloc.free(pathPtr);
-        if (handle == nullptr) {
-          throw Exception('Failed to preload $name (LoadLibraryEx)');
-        }
-      }
-      lib = DynamicLibrary.open('LiteRtLm.dll');
-    } else if (Platform.isAndroid) {
-      // LiteRT-LM ships native libs only for android_arm64 — bail with a
-      // typed message before dlopen surfaces a generic ENOENT on x86_64
-      // emulators / armeabi-v7a devices (#250). MediaPipe `.task` text
-      // inference still works on those ABIs through the Kotlin path; only
-      // `.litertlm` (FFI) requires arm64.
-      if (Abi.current() != Abi.androidArm64) {
+    gemmaLog('[LiteRtLmFfi] Checking native libraries...');
+    _warnAboutLegacyLibDir();
+
+    final out = calloc<Int>(3);
+    try {
+      final status = litert_lm_get_api_version(out, out + 1, out + 2);
+      final (major, minor, patch) = (out[0], out[1], out[2]);
+      if (status != LiteRtLmStatusCode.kLiteRtLmStatusOk ||
+          major != LITERT_LM_C_API_VERSION_MAJOR ||
+          minor < LITERT_LM_C_API_VERSION_MINOR) {
         throw UnsupportedError(
-          'flutter_gemma .litertlm models require an arm64-v8a Android device '
-          '(got ${Abi.current()}). Use a `.task` MediaPipe model on this ABI '
-          'or run on an arm64-v8a device / Apple Silicon emulator.',
+          'litert_dart needs LiteRT-LM C API '
+          '$LITERT_LM_C_API_VERSION_MAJOR.$LITERT_LM_C_API_VERSION_MINOR or a '
+          'later $LITERT_LM_C_API_VERSION_MAJOR.x, but the loaded library '
+          'reports $major.$minor.$patch (status $status). Check the '
+          'hooks.user_defines.litert_dart settings in your pubspec.yaml.',
         );
       }
-      // Load StreamProxy first (it has stream_proxy_load_global helper)
-      proxyLib = DynamicLibrary.open('libStreamProxy.so');
-      // Load LiteRtLm with RTLD_GLOBAL so GPU accelerator plugins
-      // can find LiteRt* symbols via dlsym(RTLD_DEFAULT).
-      // Dart's DynamicLibrary.open uses RTLD_LOCAL which hides symbols.
-      final loadGlobal = proxyLib
-          .lookupFunction<
-            Pointer Function(Pointer<Utf8>),
-            Pointer Function(Pointer<Utf8>)
-          >('stream_proxy_load_global');
-      final pathPtr = 'libLiteRtLm.so'.toNativeUtf8();
-      final handle = loadGlobal(pathPtr);
-      calloc.free(pathPtr);
-      if (handle == nullptr) {
-        // The most common cause we've seen is Android API < 30 (#265):
-        // upstream `libLiteRtLm.so` is built against Bionic 11+ libc and
-        // hard-references `pthread_cond_clockwait` / `sem_clockwait`,
-        // which don't exist on API 29 and below. Use a MediaPipe `.task`
-        // model instead, or bump `minSdkVersion` to 30.
-        throw Exception(
-          'Failed to load libLiteRtLm.so with RTLD_GLOBAL. '
-          'On Android, this commonly indicates API < 30: `.litertlm` models '
-          'require Android 11+ (minSdkVersion 30). For older devices use a '
-          'MediaPipe `.task` model instead. See '
-          'https://github.com/DenisovAV/flutter_gemma/issues/265',
-        );
-      }
-      lib = DynamicLibrary.open('libLiteRtLm.so'); // Now symbols are global
-    } else {
+      gemmaLog('[LiteRtLmFfi] LiteRT-LM C API $major.$minor.$patch');
+    } finally {
+      calloc.free(out);
+    }
+
+    final proxyVersion = streamProxyVersion();
+    if (proxyVersion != streamProxyAbiVersion) {
       throw UnsupportedError(
-        'Platform not supported for FFI: ${Platform.operatingSystem}',
+        'litert_dart needs version $streamProxyAbiVersion of the '
+        'litert_dart_stream_proxy library, got $proxyVersion.',
       );
     }
 
-    _bindings = LiteRtLmBindings(lib);
-    _proxyLib = proxyLib;
-    _proxyCreate = proxyLib
-        .lookupFunction<_ProxyCreateNative, _ProxyCreateDart>(
-          'stream_proxy_create',
-        );
-    _proxyFreeString = proxyLib
-        .lookupFunction<_ProxyFreeStringNative, _ProxyFreeStringDart>(
-          'stream_proxy_free_string',
-        );
-
-    // DEBUG-only: redirect native stderr to a file so we can dump absl/glog
-    // output through debugPrint after engine_create failure. Skipped in
-    // release builds — production users see crashes via os_log/Crashlytics
-    // streams (or systemd journal on Linux); redirecting stderr would
-    // silently swallow those.
-    //
-    // Linux: flutter test does not surface child-process stderr, so without
-    // this Linux integration tests get the same opaque 'Failed to create
-    // engine' as iOS without any native diagnostics.
-    if (kDebugMode &&
-        (Platform.isIOS || Platform.isLinux || Platform.isMacOS)) {
-      _nativeLogPath = '${Directory.systemTemp.path}/litertlm_native.log';
-      final redirect = proxyLib
-          .lookupFunction<
-            Int32 Function(Pointer<Utf8>),
-            int Function(Pointer<Utf8>)
-          >('stream_proxy_redirect_stderr');
-      final pathPtr = _nativeLogPath!.toNativeUtf8();
-      final rc = redirect(pathPtr);
-      calloc.free(pathPtr);
-      if (rc != 0) {
-        // Log capture is best-effort but its failure makes _dumpNativeLog
-        // useless. Surface it instead of silently continuing.
-        gemmaLog(
-          '[LiteRtLmFfi] WARNING: stderr redirect failed (rc=$rc) — '
-          'native log dumps will be empty',
-        );
-        _nativeLogPath = null;
-      } else {
-        gemmaLog('[LiteRtLmFfi] stderr redirected to $_nativeLogPath');
-      }
-    }
-
+    _bindingsReady = true;
     gemmaLog(
       '[LiteRtLmFfi/perf] _ensureBindings total: ${loadSw.elapsedMilliseconds}ms',
     );
     gemmaLog('[LiteRtLmFfi] Libraries loaded');
+  }
+
+  static bool _warnedAboutLegacyLibDir = false;
+
+  /// `LITERTLM_LIB_DIR` used to point at the native libraries at run time.
+  /// The build hook bundles them now, so say once that it is ignored.
+  static void _warnAboutLegacyLibDir() {
+    if (_warnedAboutLegacyLibDir) return;
+    _warnedAboutLegacyLibDir = true;
+    final dir = Platform.environment['LITERTLM_LIB_DIR'];
+    if (dir == null || dir.isEmpty) return;
+    stderr.writeln(
+      'litert_dart: LITERTLM_LIB_DIR is ignored since litert_dart 0.4.0. The '
+      'native libraries are bundled by the build hook. To use your own '
+      'libraries, set hooks.user_defines.litert_dart.buildMode to local and '
+      'localPath to "$dir" in your pubspec.yaml.',
+    );
   }
 
   /// Initialize the engine with model path and settings.
@@ -508,78 +340,100 @@ class LiteRtLmFfiClient {
     _backend = backend;
     final bindingsMs = initSw.elapsedMilliseconds;
     gemmaLog('[LiteRtLmFfi/perf] _ensureBindings: ${bindingsMs}ms');
-    final b = _bindings!;
 
     // Create engine settings
     final modelPathPtr = modelPath.toNativeUtf8();
     final backendPtr = backend.toNativeUtf8();
     final visionBackendPtr = enableVision ? backend.toNativeUtf8() : nullptr;
     final audioBackendPtr = enableAudio ? 'cpu'.toNativeUtf8() : nullptr;
+    final outSettings = calloc<Pointer<LiteRtLmEngineSettings>>();
 
     try {
       final settingsCreateStart = initSw.elapsedMilliseconds;
-      final settings = b.litert_lm_engine_settings_create(
-        modelPathPtr.cast(),
-        backendPtr.cast(),
-        visionBackendPtr == nullptr ? nullptr : visionBackendPtr.cast(),
-        audioBackendPtr == nullptr ? nullptr : audioBackendPtr.cast(),
+      _check(
+        litert_lm_engine_settings_create(
+          modelPathPtr.cast(),
+          backendPtr.cast(),
+          visionBackendPtr == nullptr ? nullptr : visionBackendPtr.cast(),
+          audioBackendPtr == nullptr ? nullptr : audioBackendPtr.cast(),
+          outSettings,
+        ),
+        'litert_lm_engine_settings_create',
       );
+      final settings = outSettings.value;
       gemmaLog(
         '[LiteRtLmFfi/perf] settings_create: ${initSw.elapsedMilliseconds - settingsCreateStart}ms',
       );
 
-      if (settings == nullptr) {
-        throw Exception('Failed to create engine settings');
-      }
-
       // Configure settings
-      b.litert_lm_engine_settings_set_max_num_tokens(settings, maxTokens);
+      _check(
+        litert_lm_engine_settings_set_max_num_tokens(settings, maxTokens),
+        'litert_lm_engine_settings_set_max_num_tokens',
+      );
 
       // Enable benchmarking for session metrics (token counts, timing)
-      b.litert_lm_engine_settings_enable_benchmark(settings);
+      _check(
+        litert_lm_engine_settings_enable_benchmark(settings),
+        'litert_lm_engine_settings_enable_benchmark',
+      );
 
       if (cacheDir != null) {
         final cacheDirPtr = cacheDir.toNativeUtf8();
-        // Sets cache dir on main, vision, and audio executors (C API patched)
-        b.litert_lm_engine_settings_set_cache_dir(settings, cacheDirPtr.cast());
-        calloc.free(cacheDirPtr);
+        try {
+          _check(
+            litert_lm_engine_settings_set_cache_dir(
+              settings,
+              cacheDirPtr.cast(),
+            ),
+            'litert_lm_engine_settings_set_cache_dir',
+          );
+        } finally {
+          calloc.free(cacheDirPtr);
+        }
       }
 
       if (maxNumImages > 0) {
-        b.litert_lm_engine_settings_set_max_num_images(settings, maxNumImages);
+        _check(
+          litert_lm_engine_settings_set_max_num_images(settings, maxNumImages),
+          'litert_lm_engine_settings_set_max_num_images',
+        );
       }
 
       // MTP / speculative decoding (LiteRT-LM v0.11.0+). Skip when null so
       // the SDK uses the model's default; only call when caller explicitly
       // forces on/off.
       if (enableSpeculativeDecoding != null) {
-        b.litert_lm_engine_settings_set_enable_speculative_decoding(
-          settings,
-          enableSpeculativeDecoding,
+        _check(
+          litert_lm_engine_settings_set_enable_speculative_decoding(
+            settings,
+            enableSpeculativeDecoding,
+          ),
+          'litert_lm_engine_settings_set_enable_speculative_decoding',
         );
       }
 
       // Windows NPU: point LiteRT at the directory containing
-      // `LiteRtDispatch.dll` and disable HW mask update path. Native Assets
-      // bundles both DLLs next to the executable, so resolvedExecutable.parent
-      // is the right path. Without `dispatch_lib_dir` LiteRT reads
-      // uninitialized env-option memory and engine_create crashes; without
-      // `use_hw_masking_for_npu(false)` LiteRT sets up the kWH HW mask method
-      // which Intel preview NPU (LunarLake/PantherLake) doesn't fully support
-      // → CFG check failure 0xc0000409 (per Matt Kreileder's Intel NPU
-      // pipeline instructions).
+      // `LiteRtDispatch.dll`. Native Assets bundles the DLLs next to the
+      // executable, so resolvedExecutable.parent is the right path. Without
+      // `dispatch_lib_dir` LiteRT reads uninitialized env-option memory and
+      // engine_create crashes. (The flutter_gemma build also disabled HW
+      // masking for Intel preview NPUs through a patched C API; upstream has
+      // no such setting.)
       if (Platform.isWindows && backend == 'npu') {
         final exeDir = File(Platform.resolvedExecutable).parent.path;
         final dirPtr = exeDir.toNativeUtf8();
-        b.litert_lm_engine_settings_set_litert_dispatch_lib_dir(
-          settings,
-          dirPtr.cast(),
-        );
-        calloc.free(dirPtr);
-        b.litert_lm_engine_settings_set_use_hw_masking_for_npu(settings, false);
-        gemmaLog(
-          '[LiteRtLmFfi] NPU Windows: dispatch_lib_dir=$exeDir, use_hw_masking_for_npu=false',
-        );
+        try {
+          _check(
+            litert_lm_engine_settings_set_litert_dispatch_lib_dir(
+              settings,
+              dirPtr.cast(),
+            ),
+            'litert_lm_engine_settings_set_litert_dispatch_lib_dir',
+          );
+        } finally {
+          calloc.free(dirPtr);
+        }
+        gemmaLog('[LiteRtLmFfi] NPU Windows: dispatch_lib_dir=$exeDir');
       }
 
       // Android NPU: point LiteRT at the app's nativeLibraryDir so it can
@@ -599,11 +453,17 @@ class LiteRtLmFfiClient {
           );
         }
         final dirPtr = nativeLibDir.toNativeUtf8();
-        b.litert_lm_engine_settings_set_litert_dispatch_lib_dir(
-          settings,
-          dirPtr.cast(),
-        );
-        calloc.free(dirPtr);
+        try {
+          _check(
+            litert_lm_engine_settings_set_litert_dispatch_lib_dir(
+              settings,
+              dirPtr.cast(),
+            ),
+            'litert_lm_engine_settings_set_litert_dispatch_lib_dir',
+          );
+        } finally {
+          calloc.free(dirPtr);
+        }
         gemmaLog('[LiteRtLmFfi] NPU Android: dispatch_lib_dir=$nativeLibDir');
       }
 
@@ -621,44 +481,25 @@ class LiteRtLmFfiClient {
       // per-isolate top-level `gemmaLogLevel`, default info) honours the
       // caller's setting instead of leaking perf logs at the default level.
       final isolateLogLevel = gemmaLogLevel;
-      final engineAddr = await Isolate.run(() {
+      final (engineAddr, status, error) = await Isolate.run(() {
         gemmaLogLevel = isolateLogLevel;
         final isolateSw = Stopwatch()..start();
-        // Already loaded process-wide by _ensureBindings; reopening by the same
-        // absolute path returns the cached image (isolates share the process's
-        // dyld state).
-        final lib = Platform.isIOS
-            ? DynamicLibrary.open(
-                '@executable_path/Frameworks/LiteRtLm.framework/LiteRtLm',
-              )
-            : Platform.isMacOS
-            ? DynamicLibrary.open('${nativeLibDir()}/libLiteRtLm.dylib')
-            : Platform.isLinux
-            ? DynamicLibrary.open('${nativeLibDir()}/libLiteRtLm.so')
-            : Platform.isAndroid
-            ? DynamicLibrary.open('libLiteRtLm.so')
-            : DynamicLibrary.open('LiteRtLm.dll');
-        gemmaLog(
-          '[LiteRtLmFfi/perf]   isolate: DynamicLibrary.open: ${isolateSw.elapsedMilliseconds}ms',
-          level: GemmaLogLevel.verbose,
-        );
-        final lookupStart = isolateSw.elapsedMilliseconds;
-        final create = lib
-            .lookupFunction<
-              Pointer Function(Pointer),
-              Pointer Function(Pointer)
-            >('litert_lm_engine_create');
-        gemmaLog(
-          '[LiteRtLmFfi/perf]   isolate: lookupFunction: ${isolateSw.elapsedMilliseconds - lookupStart}ms',
-          level: GemmaLogLevel.verbose,
-        );
-        final createStart = isolateSw.elapsedMilliseconds;
-        final ptr = create(Pointer.fromAddress(settingsAddr)).address;
-        gemmaLog(
-          '[LiteRtLmFfi/perf]   isolate: native litert_lm_engine_create: ${isolateSw.elapsedMilliseconds - createStart}ms',
-          level: GemmaLogLevel.verbose,
-        );
-        return ptr;
+        // The @Native binding resolves the same code asset in every isolate.
+        final outEngine = calloc<Pointer<LiteRtLmEngine>>();
+        try {
+          final status = litert_lm_engine_create(
+            Pointer.fromAddress(settingsAddr),
+            outEngine,
+          );
+          gemmaLog(
+            '[LiteRtLmFfi/perf]   isolate: native litert_lm_engine_create: ${isolateSw.elapsedMilliseconds}ms',
+            level: GemmaLogLevel.verbose,
+          );
+          // The last error message is thread-local, so read it here.
+          return (outEngine.value.address, status, _lastError());
+        } finally {
+          calloc.free(outEngine);
+        }
       });
       _engine = Pointer<LiteRtLmEngine>.fromAddress(engineAddr);
       sw.stop();
@@ -668,12 +509,16 @@ class LiteRtLmFfiClient {
       gemmaLog(
         '[LiteRtLmFfi] litert_lm_engine_create took ${sw.elapsedMilliseconds}ms',
       );
-      b.litert_lm_engine_settings_delete(settings);
+      litert_lm_engine_settings_delete(settings);
 
-      if (_engine == null || _engine == nullptr) {
+      if (status != LiteRtLmStatusCode.kLiteRtLmStatusOk ||
+          _engine == null ||
+          _engine == nullptr) {
+        _engine = null;
         _dumpNativeLog();
         throw Exception(
-          'Failed to create engine. Model may be invalid: $modelPath',
+          'Failed to create engine (status $status)$error. '
+          'Model may be invalid: $modelPath',
         );
       }
 
@@ -691,6 +536,7 @@ class LiteRtLmFfiClient {
       // dump only reads a file, doesn't touch native state.
       _dumpNativeLog();
     } finally {
+      calloc.free(outSettings);
       calloc.free(modelPathPtr);
       calloc.free(backendPtr);
       if (visionBackendPtr != nullptr) calloc.free(visionBackendPtr);
@@ -754,106 +600,173 @@ class LiteRtLmFfiClient {
     int? maxOutputTokens,
   }) {
     _assertInitialized();
-    final b = _bindings!;
 
     // Always build a sessionConfig with the caller's sampler params — even
     // when there's no systemMessage/tools. Otherwise temperature, topK,
     // topP, and seed get silently dropped on the floor and the model
     // falls back to its baked-in defaults (typically greedy), making
     // every call ignore stochastic decoding requests.
-    //
-    // This requires a patched libLiteRtLm.{so,dylib,dll} where
-    // litert_lm_conversation_config_create accepts the 6-arg overload
-    // and applies session_config via the upstream setter chain. See
-    // native/litert_lm/patch_c_api.sh ("PATCH: 6-arg overload").
-    final sessionConfig = b.litert_lm_session_config_create();
-
-    // NPU executor on LiteRT-LM only supports internal greedy sampling — any
-    // sampler params we pass cause engine_create / generation failures
-    // upstream. Skip the setter chain in that case; CPU/GPU paths are
-    // unaffected.
-    if (_backend != 'npu') {
-      final samplerParams = calloc<LiteRtLmSamplerParams>();
-      // Upstream LiteRT-LM (commit 5e0d86b) only implements TopP sampling at
-      // engine level — sampler type 1 (TopK) and 3 (Greedy) are rejected with
-      // "UNIMPLEMENTED: Sampler type: N not implemented yet." Use TopP (=2)
-      // unconditionally and pass top_k as a hint; native respects both fields
-      // even though it's gated by the type tag.
-      samplerParams.ref.typeAsInt = 2; // always TopP
-      samplerParams.ref.top_k = topK;
-      samplerParams.ref.top_p = topP ?? 0.95;
-      samplerParams.ref.temperature = temperature;
-      samplerParams.ref.seed = seed;
-      b.litert_lm_session_config_set_sampler_params(
-        sessionConfig,
-        samplerParams,
-      );
-      calloc.free(samplerParams);
-    } else {
-      gemmaLog(
-        '[LiteRtLmFfi] NPU backend — sampler params '
-        '(temperature, topK, topP, seed) ignored, engine uses '
-        'internal greedy sampling.',
-      );
-    }
-
-    // Optional per-session cap on how many tokens are *generated* (output),
-    // independent of the engine's context window (maxTokens / KV-cache). This
-    // is what callers usually want when they say "limit the response length".
-    // Skipped on NPU for the same reason as sampler params: the NPU executor
-    // only supports internal greedy sampling and rejects extra session config
-    // upstream — setting it there risks engine_create/generation failures.
-    if (maxOutputTokens != null) {
-      if (_backend != 'npu') {
-        b.litert_lm_session_config_set_max_output_tokens(
-          sessionConfig,
-          maxOutputTokens,
-        );
-      } else {
-        gemmaLog(
-          '[LiteRtLmFfi] NPU backend — maxOutputTokens ($maxOutputTokens) '
-          'ignored (NPU executor uses internal greedy sampling).',
-        );
-      }
-    }
-
+    final out = calloc<Pointer<Void>>();
     final systemPtr = systemMessage?.toNativeUtf8();
     final toolsPtr = toolsJson?.toNativeUtf8();
     final messagesPtr = messagesJson?.toNativeUtf8();
-
-    final Pointer<LiteRtLmConversationConfig> convConfig = b
-        .litert_lm_conversation_config_create(
-          _engine!,
-          sessionConfig,
-          systemPtr?.cast() ?? nullptr,
-          toolsPtr?.cast() ?? nullptr,
-          messagesPtr?.cast() ?? nullptr,
-          toolsJson != null,
-        );
-
-    b.litert_lm_session_config_delete(sessionConfig);
-    if (systemPtr != null) calloc.free(systemPtr);
-    if (toolsPtr != null) calloc.free(toolsPtr);
-    if (messagesPtr != null) calloc.free(messagesPtr);
-
-    if (convConfig == nullptr) {
-      throw Exception(
-        'litert_lm_conversation_config_create returned null '
-        '(systemMessage=${systemMessage != null}, tools=${toolsJson != null}, '
-        'temperature=$temperature, topK=$topK, topP=$topP)',
+    Pointer<LiteRtLmSessionConfig> sessionConfig = nullptr;
+    Pointer<LiteRtLmConversationConfig> convConfig = nullptr;
+    try {
+      _check(
+        litert_lm_session_config_create(out.cast()),
+        'litert_lm_session_config_create',
       );
+      sessionConfig = out.value.cast();
+
+      // NPU executor on LiteRT-LM only supports internal greedy sampling — any
+      // sampler params we pass cause engine_create / generation failures
+      // upstream. Skip the setter chain in that case; CPU/GPU paths are
+      // unaffected.
+      if (_backend != 'npu') {
+        _check(
+          litert_lm_sampler_params_create(
+            LiteRtLmSamplerType.kLiteRtLmSamplerTypeTopP,
+            out.cast(),
+          ),
+          'litert_lm_sampler_params_create',
+        );
+        final samplerParams = out.value.cast<LiteRtLmSamplerParams>();
+        try {
+          // TopP with top_k as a hint, like the flutter_gemma client did.
+          _check(
+            litert_lm_sampler_params_set_top_k(samplerParams, topK),
+            'litert_lm_sampler_params_set_top_k',
+          );
+          _check(
+            litert_lm_sampler_params_set_top_p(samplerParams, topP ?? 0.95),
+            'litert_lm_sampler_params_set_top_p',
+          );
+          _check(
+            litert_lm_sampler_params_set_temperature(
+              samplerParams,
+              temperature,
+            ),
+            'litert_lm_sampler_params_set_temperature',
+          );
+          _check(
+            litert_lm_sampler_params_set_seed(samplerParams, seed),
+            'litert_lm_sampler_params_set_seed',
+          );
+          _check(
+            litert_lm_session_config_set_sampler_params(
+              sessionConfig,
+              samplerParams,
+            ),
+            'litert_lm_session_config_set_sampler_params',
+          );
+        } finally {
+          litert_lm_sampler_params_delete(samplerParams);
+        }
+      } else {
+        gemmaLog(
+          '[LiteRtLmFfi] NPU backend — sampler params '
+          '(temperature, topK, topP, seed) ignored, engine uses '
+          'internal greedy sampling.',
+        );
+      }
+
+      // Optional per-session cap on how many tokens are *generated* (output),
+      // independent of the engine's context window (maxTokens / KV-cache).
+      // This is what callers usually want when they say "limit the response
+      // length". Skipped on NPU for the same reason as sampler params: the NPU
+      // executor only supports internal greedy sampling and rejects extra
+      // session config upstream — setting it there risks
+      // engine_create/generation failures.
+      if (maxOutputTokens != null) {
+        if (_backend != 'npu') {
+          _check(
+            litert_lm_session_config_set_max_output_tokens(
+              sessionConfig,
+              maxOutputTokens,
+            ),
+            'litert_lm_session_config_set_max_output_tokens',
+          );
+        } else {
+          gemmaLog(
+            '[LiteRtLmFfi] NPU backend — maxOutputTokens ($maxOutputTokens) '
+            'ignored (NPU executor uses internal greedy sampling).',
+          );
+        }
+      }
+
+      _check(
+        litert_lm_conversation_config_create(out.cast()),
+        'litert_lm_conversation_config_create',
+      );
+      convConfig = out.value.cast();
+      _check(
+        litert_lm_conversation_config_set_session_config(
+          convConfig,
+          sessionConfig,
+        ),
+        'litert_lm_conversation_config_set_session_config',
+      );
+      if (systemPtr != null) {
+        _check(
+          litert_lm_conversation_config_set_system_message(
+            convConfig,
+            systemPtr.cast(),
+          ),
+          'litert_lm_conversation_config_set_system_message',
+        );
+      }
+      if (toolsPtr != null) {
+        _check(
+          litert_lm_conversation_config_set_tools(convConfig, toolsPtr.cast()),
+          'litert_lm_conversation_config_set_tools',
+        );
+        _check(
+          litert_lm_conversation_config_set_enable_constrained_decoding(
+            convConfig,
+            true,
+          ),
+          'litert_lm_conversation_config_set_enable_constrained_decoding',
+        );
+      }
+      if (messagesPtr != null) {
+        _check(
+          litert_lm_conversation_config_set_messages(
+            convConfig,
+            messagesPtr.cast(),
+          ),
+          'litert_lm_conversation_config_set_messages',
+        );
+      }
+
+      final status = litert_lm_conversation_create(
+        _engine!,
+        convConfig,
+        out.cast(),
+      );
+      if (status != LiteRtLmStatusCode.kLiteRtLmStatusOk ||
+          out.value == nullptr) {
+        _dumpNativeLog();
+        throw Exception(
+          'Failed to create conversation (status $status)${_lastError()} '
+          '(systemMessage=${systemMessage != null}, '
+          'tools=${toolsJson != null}, temperature=$temperature, '
+          'topK=$topK, topP=$topP)',
+        );
+      }
+      return out.value.cast();
+    } finally {
+      if (convConfig != nullptr) {
+        litert_lm_conversation_config_delete(convConfig);
+      }
+      if (sessionConfig != nullptr) {
+        litert_lm_session_config_delete(sessionConfig);
+      }
+      calloc.free(out);
+      if (systemPtr != null) calloc.free(systemPtr);
+      if (toolsPtr != null) calloc.free(toolsPtr);
+      if (messagesPtr != null) calloc.free(messagesPtr);
     }
-
-    final conv = b.litert_lm_conversation_create(_engine!, convConfig);
-
-    b.litert_lm_conversation_config_delete(convConfig);
-
-    if (conv == nullptr) {
-      _dumpNativeLog();
-      throw Exception('Failed to create conversation');
-    }
-
-    return conv;
   }
 
   /// Legacy single-conversation create. Closes the previous legacy
@@ -944,7 +857,8 @@ class LiteRtLmFfiClient {
       imagesBytes: imageBytes,
       audioBytes: audioBytes,
     );
-    final extraContext = enableThinking ? '{"enable_thinking": true}' : null;
+    // Say it either way: some models (e.g. Qwen3) think unless told not to.
+    final extraContext = '{"enable_thinking": $enableThinking}';
     return _sendMessageStreamRawOn(
       conv,
       messageJson,
@@ -967,7 +881,8 @@ class LiteRtLmFfiClient {
       imagesBytes: imageBytes,
       audioBytes: audioBytes,
     );
-    final extraContext = enableThinking ? '{"enable_thinking": true}' : null;
+    // Say it either way: some models (e.g. Qwen3) think unless told not to.
+    final extraContext = '{"enable_thinking": $enableThinking}';
     return _sendMessageStreamRawOn(
       conv,
       messageJson,
@@ -1211,7 +1126,6 @@ class LiteRtLmFfiClient {
     String? extraContext,
   }) {
     _assertInitialized();
-    final b = _bindings!;
 
     final controller = StreamController<String>();
 
@@ -1220,12 +1134,24 @@ class LiteRtLmFfiClient {
         ? extraContext.toNativeUtf8()
         : nullptr;
 
-    // NativeCallable.listener is thread-safe — the callback can be
-    // invoked from the native background thread that LiteRT-LM uses
-    // for streaming, and Dart will marshal it to the right isolate.
-    // Dart callback — receives heap-copied strings from proxy
-    late final NativeCallable<_StreamCallbackNative> callable;
-    callable = NativeCallable<_StreamCallbackNative>.listener((
+    // LiteRT-LM calls the stream callback on its own thread and the chunk is
+    // only valid during that call, so a NativeCallable.listener (which runs
+    // later, on this isolate) can't read it. The stream proxy library reads
+    // the chunk on the native thread and forwards heap copies of the strings
+    // to this listener, which frees them.
+    late final NativeCallable<StreamProxyChunkCallback> callable;
+    var proxy = nullptr.cast<Void>();
+    void cleanUp() {
+      callable.close();
+      if (proxy != nullptr) {
+        streamProxyDestroy(proxy);
+        proxy = nullptr;
+      }
+      calloc.free(messagePtr);
+      if (extraPtr != nullptr) calloc.free(extraPtr);
+    }
+
+    callable = NativeCallable<StreamProxyChunkCallback>.listener((
       Pointer<Void> data,
       Pointer<Char> chunk,
       int isFinal,
@@ -1233,7 +1159,8 @@ class LiteRtLmFfiClient {
     ) {
       if (errorMsg != nullptr && errorMsg.address != 0) {
         final error = errorMsg.cast<Utf8>().toDartString();
-        _proxyFreeString!(errorMsg); // free strdup'd string
+        streamProxyFreeString(errorMsg); // free strdup'd string
+        if (chunk != nullptr) streamProxyFreeString(chunk);
         // stopGeneration() (and any other caller-initiated cancel) surfaces
         // here as a CANCELLED error from native. That's not an error from
         // the API consumer's perspective — the stream just stops cleanly
@@ -1244,15 +1171,13 @@ class LiteRtLmFfiClient {
           controller.addError(Exception('Stream error: $error'));
           controller.close();
         }
-        callable.close();
-        calloc.free(messagePtr);
-        if (extraPtr != nullptr) calloc.free(extraPtr);
+        cleanUp();
         return;
       }
 
       if (chunk != nullptr && chunk.address != 0) {
         final text = chunk.cast<Utf8>().toDartString();
-        _proxyFreeString!(chunk); // free strdup'd string
+        streamProxyFreeString(chunk); // free strdup'd string
         if (text.isNotEmpty) {
           controller.add(text);
         }
@@ -1260,56 +1185,78 @@ class LiteRtLmFfiClient {
 
       if (isFinal != 0) {
         controller.close();
-        callable.close();
-        calloc.free(messagePtr);
-        if (extraPtr != nullptr) calloc.free(extraPtr);
+        cleanUp();
       }
     });
 
-    // Create proxy that strdup's strings before forwarding to Dart callback
-    final outProxyFn = calloc<Pointer<NativeFunction<_StreamCallbackNative>>>();
-    final proxyData = _proxyCreate!(
+    proxy = streamProxyCreate(
       callable.nativeFunction,
-      nullptr,
-      outProxyFn,
+      getText:
+          Native.addressOf<
+            NativeFunction<
+              UnsignedInt Function(
+                Pointer<LiteRtLmStreamChunk>,
+                Pointer<Pointer<Char>>,
+              )
+            >
+          >(litert_lm_stream_chunk_get_text),
+      isFinal:
+          Native.addressOf<
+            NativeFunction<
+              UnsignedInt Function(Pointer<LiteRtLmStreamChunk>, Pointer<Bool>)
+            >
+          >(litert_lm_stream_chunk_is_final),
+      getError:
+          Native.addressOf<
+            NativeFunction<
+              UnsignedInt Function(
+                Pointer<LiteRtLmStreamChunk>,
+                Pointer<Pointer<Char>>,
+              )
+            >
+          >(litert_lm_stream_chunk_get_error),
     );
-    final proxyFn = outProxyFn.value;
-    calloc.free(outProxyFn);
+    if (proxy == nullptr) {
+      cleanUp();
+      throw StateError('litert_dart_stream_proxy_create returned null');
+    }
 
-    // v0.12.0 send_message_stream takes a LiteRtLmConversationOptionalArgs*
-    // that must be a real allocation (passing null sigsegvs inside
-    // litert_lm_lib). We allocate an empty one per call and free it after
-    // the native call returns; the callback fires synchronously inside.
-    final optionalArgs = b.litert_lm_conversation_optional_args_create();
-    if (optionalArgs == nullptr) {
-      calloc.free(messagePtr);
-      if (extraPtr != nullptr) calloc.free(extraPtr);
-      callable.close();
+    // send_message_stream takes a LiteRtLmConversationOptionalArgs* that must
+    // be a real allocation (passing null sigsegvs inside litert_lm_lib). We
+    // allocate an empty one per call and free it after the native call
+    // returns.
+    final outArgs = calloc<Pointer<LiteRtLmConversationOptionalArgs>>();
+    final argsStatus = litert_lm_conversation_optional_args_create(outArgs);
+    final optionalArgs = outArgs.value;
+    calloc.free(outArgs);
+    if (argsStatus != LiteRtLmStatusCode.kLiteRtLmStatusOk) {
+      cleanUp();
       throw StateError(
-        'litert_lm_conversation_optional_args_create returned null — '
-        'native libLiteRtLm.dylib initialization failure',
+        'litert_lm_conversation_optional_args_create failed '
+        '(status $argsStatus)${_lastError()}',
       );
     }
 
-    final result = b.litert_lm_conversation_send_message_stream(
+    final result = litert_lm_conversation_send_message_stream(
       conv,
       messagePtr.cast(),
       extraPtr == nullptr ? nullptr : extraPtr.cast(),
       optionalArgs,
-      proxyFn.cast(),
-      proxyData,
+      Native.addressOf<
+            NativeFunction<Void Function(Pointer<Void>, Pointer<Void>)>
+          >(streamProxyCallback)
+          .cast(),
+      proxy,
     );
 
-    b.litert_lm_conversation_optional_args_delete(optionalArgs);
+    litert_lm_conversation_optional_args_delete(optionalArgs);
 
-    if (result != 0) {
+    if (result != LiteRtLmStatusCode.kLiteRtLmStatusOk) {
       controller.addError(
-        Exception('Failed to start streaming (code: $result)'),
+        Exception('Failed to start streaming (code: $result)${_lastError()}'),
       );
       controller.close();
-      callable.close();
-      calloc.free(messagePtr);
-      if (extraPtr != nullptr) calloc.free(extraPtr);
+      cleanUp();
     }
 
     // Consumer abandoned the stream (subscription.cancel) without calling
@@ -1348,44 +1295,47 @@ class LiteRtLmFfiClient {
   }) {
     return _nativeMutex.protect(() async {
       _assertInitialized();
-      final b = _bindings!;
 
       final messagePtr = messageJson.toNativeUtf8();
       final extraPtr = extraContext != null
           ? extraContext.toNativeUtf8()
           : nullptr;
-
-      // v0.12.0 send_message requires a non-null LiteRtLmConversationOptionalArgs*.
-      final optionalArgs = b.litert_lm_conversation_optional_args_create();
-      if (optionalArgs == nullptr) {
-        calloc.free(messagePtr);
-        if (extraPtr != nullptr) calloc.free(extraPtr);
-        throw StateError(
-          'litert_lm_conversation_optional_args_create returned null — '
-          'native libLiteRtLm.dylib initialization failure',
-        );
-      }
+      final out = calloc<Pointer<Void>>();
 
       try {
-        final response = b.litert_lm_conversation_send_message(
-          conv,
-          messagePtr.cast(),
-          extraPtr == nullptr ? nullptr : extraPtr.cast(),
-          optionalArgs,
+        // send_message requires a non-null LiteRtLmConversationOptionalArgs*.
+        _check(
+          litert_lm_conversation_optional_args_create(out.cast()),
+          'litert_lm_conversation_optional_args_create',
         );
-
-        if (response == nullptr) {
-          throw Exception('send_message returned null');
+        final optionalArgs = out.value.cast<LiteRtLmConversationOptionalArgs>();
+        try {
+          _check(
+            litert_lm_conversation_send_message(
+              conv,
+              messagePtr.cast(),
+              extraPtr == nullptr ? nullptr : extraPtr.cast(),
+              optionalArgs,
+              out.cast(),
+            ),
+            'litert_lm_conversation_send_message',
+          );
+        } finally {
+          litert_lm_conversation_optional_args_delete(optionalArgs);
         }
-
-        final strPtr = b.litert_lm_json_response_get_string(response);
-        final result = strPtr == nullptr
-            ? ''
-            : strPtr.cast<Utf8>().toDartString();
-        b.litert_lm_json_response_delete(response);
-        return result;
+        final response = out.value.cast<LiteRtLmJsonResponse>();
+        try {
+          _check(
+            litert_lm_json_response_get_string(response, out.cast()),
+            'litert_lm_json_response_get_string',
+          );
+          final strPtr = out.value;
+          return strPtr == nullptr ? '' : strPtr.cast<Utf8>().toDartString();
+        } finally {
+          litert_lm_json_response_delete(response);
+        }
       } finally {
-        b.litert_lm_conversation_optional_args_delete(optionalArgs);
+        calloc.free(out);
         calloc.free(messagePtr);
         if (extraPtr != nullptr) calloc.free(extraPtr);
       }
@@ -1400,8 +1350,8 @@ class LiteRtLmFfiClient {
 
   /// Cancel ongoing generation on the given conversation.
   void _cancelOn(Pointer<LiteRtLmConversation> conv) {
-    if (_bindings != null) {
-      _bindings!.litert_lm_conversation_cancel_process(conv);
+    if (_bindingsReady) {
+      litert_lm_conversation_cancel_process(conv);
       gemmaLog('[LiteRtLmFfi] Generation cancelled');
     }
   }
@@ -1414,8 +1364,8 @@ class LiteRtLmFfiClient {
   /// Delete a conversation pointer. Called by
   /// [LiteRtLmConversationHandle.close].
   void _deleteConversation(Pointer<LiteRtLmConversation> conv) {
-    if (_bindings != null) {
-      _bindings!.litert_lm_conversation_delete(conv);
+    if (_bindingsReady) {
+      litert_lm_conversation_delete(conv);
       gemmaLog('[LiteRtLmFfi] Conversation closed');
     }
   }
@@ -1444,8 +1394,8 @@ class LiteRtLmFfiClient {
       _virtualActiveToken = null;
     }
 
-    if (_engine != null && _engine != nullptr && _bindings != null) {
-      _bindings!.litert_lm_engine_delete(_engine!);
+    if (_engine != null && _engine != nullptr && _bindingsReady) {
+      litert_lm_engine_delete(_engine!);
       _engine = null;
       gemmaLog('[LiteRtLmFfi] Engine deleted');
     }
@@ -1457,65 +1407,92 @@ class LiteRtLmFfiClient {
   /// Get session metrics from the given conversation including token usage.
   /// Returns empty SessionMetrics if benchmark unavailable.
   SessionMetrics _getMetricsOn(Pointer<LiteRtLmConversation> conv) {
-    if (_bindings == null) {
+    if (!_bindingsReady) {
       return SessionMetrics();
     }
 
-    final benchmarkInfo = _bindings!.litert_lm_conversation_get_benchmark_info(
-      conv,
-    );
-    if (benchmarkInfo == nullptr) {
+    final outInfo = calloc<Pointer<LiteRtLmBenchmarkInfo>>();
+    final status = litert_lm_conversation_get_benchmark_info(conv, outInfo);
+    final benchmarkInfo = outInfo.value;
+    calloc.free(outInfo);
+    if (status != LiteRtLmStatusCode.kLiteRtLmStatusOk ||
+        benchmarkInfo == nullptr) {
       return SessionMetrics();
     }
+
+    final outSize = calloc<Size>();
+    final outDouble = calloc<Double>();
+    // Returns the value written by [call], or [fallback] if it failed.
+    int readSize(int Function(Pointer<Size>) call, {int fallback = 0}) =>
+        call(outSize) == LiteRtLmStatusCode.kLiteRtLmStatusOk
+        ? outSize.value
+        : fallback;
+    double readDouble(int Function(Pointer<Double>) call) =>
+        call(outDouble) == LiteRtLmStatusCode.kLiteRtLmStatusOk
+        ? outDouble.value
+        : 0;
 
     try {
       // Get number of turns
-      final numPrefillTurns = _bindings!
-          .litert_lm_benchmark_info_get_num_prefill_turns(benchmarkInfo);
-      final numDecodeTurns = _bindings!
-          .litert_lm_benchmark_info_get_num_decode_turns(benchmarkInfo);
+      final numPrefillTurns = readSize(
+        (out) =>
+            litert_lm_benchmark_info_get_num_prefill_turns(benchmarkInfo, out),
+      );
+      final numDecodeTurns = readSize(
+        (out) =>
+            litert_lm_benchmark_info_get_num_decode_turns(benchmarkInfo, out),
+      );
 
       // Sum up tokens from all turns
       var inputTokens = 0;
       var outputTokens = 0;
 
       for (var i = 0; i < numPrefillTurns; i++) {
-        inputTokens += _bindings!
-            .litert_lm_benchmark_info_get_prefill_token_count_at(
-              benchmarkInfo,
-              i,
-            );
+        inputTokens += readSize(
+          (out) => litert_lm_benchmark_info_get_prefill_token_count_at(
+            benchmarkInfo,
+            i,
+            out,
+          ),
+        );
       }
 
       for (var i = 0; i < numDecodeTurns; i++) {
-        outputTokens += _bindings!
-            .litert_lm_benchmark_info_get_decode_token_count_at(
-              benchmarkInfo,
-              i,
-            );
+        outputTokens += readSize(
+          (out) => litert_lm_benchmark_info_get_decode_token_count_at(
+            benchmarkInfo,
+            i,
+            out,
+          ),
+        );
       }
 
       // Get timing info if available
-      final timeToFirstToken = _bindings!
-          .litert_lm_benchmark_info_get_time_to_first_token(benchmarkInfo);
-      final initTime = _bindings!
-          .litert_lm_benchmark_info_get_total_init_time_in_second(
-            benchmarkInfo,
-          );
+      final timeToFirstToken = readDouble(
+        (out) => litert_lm_benchmark_info_get_time_to_first_token(
+          benchmarkInfo,
+          out,
+        ),
+      );
+      final initTime = readDouble(
+        (out) => litert_lm_benchmark_info_get_total_init_time_in_second(
+          benchmarkInfo,
+          out,
+        ),
+      );
 
       // Calculate average tokens per second from last decode turn if available
       double? tokensPerSecond;
       if (numDecodeTurns > 0) {
-        tokensPerSecond = _bindings!
-            .litert_lm_benchmark_info_get_decode_tokens_per_sec_at(
-              benchmarkInfo,
-              numDecodeTurns - 1,
-            );
+        tokensPerSecond = readDouble(
+          (out) => litert_lm_benchmark_info_get_decode_tokens_per_sec_at(
+            benchmarkInfo,
+            numDecodeTurns - 1,
+            out,
+          ),
+        );
         if (tokensPerSecond <= 0) tokensPerSecond = null;
       }
-
-      // Cleanup benchmark info
-      _bindings!.litert_lm_benchmark_info_delete(benchmarkInfo);
 
       return SessionMetrics(
         inputTokens: inputTokens,
@@ -1529,8 +1506,12 @@ class LiteRtLmFfiClient {
       );
     } catch (e) {
       gemmaLog('[LiteRtLmFfiClient] Error getting metrics: $e');
-      _bindings!.litert_lm_benchmark_info_delete(benchmarkInfo);
       return SessionMetrics();
+    } finally {
+      calloc.free(outSize);
+      calloc.free(outDouble);
+      // Cleanup benchmark info
+      litert_lm_benchmark_info_delete(benchmarkInfo);
     }
   }
 

@@ -56,9 +56,9 @@ class LiteRtModel {
   ///   overhead; on CPU, image analysis is slow.
   /// - [maxImages]: max images per request when [enableVision] is true.
   ///
-  /// Native binaries are resolved via `LITERTLM_LIB_DIR`, `./native/<platform>`
-  /// or the flutter_gemma cache (see README). Throws if the engine cannot be
-  /// created (invalid model, missing binaries, unavailable backend).
+  /// The native libraries are bundled by the package's build hook (see
+  /// "Native libraries" in the README). Throws if the engine cannot be
+  /// created (invalid model, incompatible library, unavailable backend).
   static Future<LiteRtModel> load(
     String modelPath, {
     String backend = 'cpu',
