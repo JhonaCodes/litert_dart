@@ -1,0 +1,52 @@
+# Regenerate lib/src/client/litert_lm_bindings.dart with:
+#   dart run ffigen --config ffigen.yaml
+#
+# The headers in third_party/litert_lm/c/ are copied from the LiteRT-LM release
+# that .github/workflows/native-build.yml builds (see LITERT_LM_VERSION there).
+name: LiteRtLmBindings
+description: Bindings for the LiteRT-LM C API.
+output: 'lib/src/client/litert_lm_bindings.dart'
+ffi-native:
+  asset-id: 'package:litert_dart/litert_lm'
+headers:
+  entry-points:
+    - 'third_party/litert_lm/c/engine.h'
+    - 'third_party/litert_lm/c/conversation.h'
+    - 'third_party/litert_lm/c/error_reporter.h'
+  include-directives:
+    - 'third_party/litert_lm/c/engine.h'
+    - 'third_party/litert_lm/c/conversation.h'
+    - 'third_party/litert_lm/c/error_reporter.h'
+compiler-opts:
+  - '-Ithird_party/litert_lm'
+compiler-opts-automatic:
+  macos:
+    include-c-standard-library: true
+preamble: |
+  // Bindings for the LiteRT-LM C API (Apache-2.0, see
+  // third_party/litert_lm/LICENSE), resolved from the
+  // `package:litert_dart/litert_lm` code asset added by hook/build.dart.
+  // ignore_for_file: type=lint
+functions:
+  include:
+    - 'litert_lm_.*'
+structs:
+  include:
+    - 'LiteRtLm.*'
+enums:
+  include:
+    - 'LiteRtLm.*'
+  as-int:
+    include:
+      - '.*'
+typedefs:
+  include:
+    - 'LiteRtLm.*'
+macros:
+  include:
+    - 'LITERT_LM_C_API_VERSION_.*'
+unnamed-enums:
+  include:
+    - '.*'
+silence-enum-warning: true
+sort: true

@@ -6,9 +6,9 @@
 # https://dart.dev/tools/pub/private-files#pubspec-lock.
 pubspec.lock
 
-# Binarios nativos: se bajan con `dart run litert_dart:fetch_natives`, no se versionan.
-native/*/
-!native/.gitkeep
+# Native libraries from the old `fetch_natives` (before 0.4.0) or for
+# `buildMode: local`; never committed.
+native/
 
 # macOS
 .DS_Store

@@ -14,20 +14,23 @@ your app / API  ──►  LiteRtModel (Dart facade)
               LiteRtLmFfiClient (dart:ffi)
                        │  C API calls
                        ▼
-        libLiteRtLm.dylib / .so   (LiteRT-LM engine, C++)
-             + libGemmaModelConstraintProvider
-             + libStreamProxy   (stderr redirect, RTLD_GLOBAL loading)
-             + libLiteRtMetalAccelerator (macOS GPU, optional)
+        liblitert-lm.so / .dylib / litert-lm.dll   (LiteRT-LM engine, C++)
+             + liblitert_dart_stream_proxy   (copies streamed chunks for Dart)
 ```
+
+Both libraries are code assets added by `hook/build.dart`; the `@Native`
+bindings resolve them by asset id.
 
 ## Layers
 
 | Layer | File | Origin |
 |---|---|---|
 | Public facade | `lib/src/litert_model.dart` | Ours (JhonaCodes) |
-| Native lib resolution | `lib/src/native_libs.dart` | Ours |
-| Native lib fetcher | `bin/fetch_natives.dart` | Ours |
-| C binding (FFI) | `lib/src/client/litert_lm_bindings.dart` | Derived from flutter_gemma (MIT) |
+| Build hook | `hook/build.dart`, `lib/src/hook_helpers/` | Ours |
+| Stream proxy | `src/litert_dart_stream_proxy.c`, `lib/src/client/stream_proxy_bindings.dart` | Ours |
+| Native lib release | `.github/workflows/native-build.yml`, `RELEASING.md` | Ours |
+| Deprecated path helpers | `lib/src/native_libs.dart`, `bin/fetch_natives.dart` | Ours |
+| C binding (FFI) | `lib/src/client/litert_lm_bindings.dart` | ffigen, from upstream `c/*.h` |
 | LiteRT-LM client | `lib/src/client/litert_lm_client.dart` | Derived (patched) |
 | Chunk parser | `lib/src/client/sdk_text_extractor.dart` | Derived |
 | Shims | `lib/src/client/shims.dart`, `gemma_log.dart` | Ours (Flutter symbol stubs) |
@@ -39,16 +42,19 @@ bundles the libraries in a `.app`. We reuse only its FFI layer and stub the few
 Flutter symbols it touched (`debugPrint`, `kDebugMode`, `MethodChannel`,
 `SessionMetrics`) in `shims.dart`.
 
-**Dylib loading (macOS).** Outside a `.app`, the dylibs live flat in a directory.
-`libLiteRtLm` depends (via `@rpath`) on `libGemmaModelConstraintProvider` and
-`dlopen`s the Metal accelerator by basename. We preload them with `RTLD_GLOBAL`
-via `stream_proxy_load_global` (from `libStreamProxy`) by absolute path, so dyld
-resolves them by install-name. Linux mirrors this with the `.so` set.
+**Native assets.** The build hook downloads `liblitert-lm` and the stream proxy
+from this project's releases (SHA-256 pinned in
+`lib/src/hook_helpers/hashes.dart`) and bundles them; `local` and `system`
+modes take them from the user instead. The bindings are `@Native` functions,
+so there is no path resolution and no `DynamicLibrary.open`. Our CMake build
+is CPU only and self-contained, so there are no companion libraries to
+preload with `RTLD_GLOBAL` any more.
 
-**Our own binaries.** We do not depend on any third party for the binaries:
-`fetch_natives` downloads the `.tar.gz` from this project's own SHA256-verified
-release into `./native/<platform>`. `nativeLibDir()` resolves: env
-`LITERTLM_LIB_DIR` → `./native/<platform>` → flutter_gemma cache (dev fallback).
+**Stream proxy.** LiteRT-LM calls the streaming callback on its own thread,
+with a chunk that is only valid during the call. A `NativeCallable.listener`
+runs later on the isolate, so the small C proxy reads the chunk on the native
+thread and forwards copies. It doesn't link LiteRT-LM (Dart passes it the
+chunk accessors), so it works with any C API 1.x library.
 
 **Do not hijack fds.** The engine writes glog/absl to stderr. We do NOT redirect
 it (the native redirect also captured the consumer's stdout). The consumer
@@ -63,6 +69,5 @@ conversation per prompt.
 - **GPU (Metal)**: LiteRT-LM looks up the accelerator as a `.framework` under
   `@executable_path/../Frameworks/…` (only exists inside a `.app`). We'd need to
   place/rename the framework on the search path to enable GPU.
-- **Linux**: wired and analyzer-clean; run on a real Linux host to confirm.
 - **Trim the client**: it still carries features we don't expose (multimodal,
   tools, embeddings, virtual sessions). Can be trimmed without changing the API.

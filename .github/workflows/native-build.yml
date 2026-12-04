@@ -1,0 +1,575 @@
+# Builds the native libraries that the `fetch` build mode of hook/build.dart
+# downloads, smoke-tests them, publishes them as an immutable GitHub release,
+# and opens a pull request that pins their SHA-256 hashes in
+# lib/src/hook_helpers/hashes.dart. See RELEASING.md.
+#
+# Each target ships two libraries:
+# - liblitert-lm (litert-lm.dll on Windows): the LiteRT-LM C API.
+# - liblitert_dart_stream_proxy: src/litert_dart_stream_proxy.c, which copies
+#   stream chunks on LiteRT-LM's thread for the Dart listener.
+#
+# Where LiteRT-LM comes from:
+# - Linux and Android: built from the pinned upstream source archive with
+#   upstream's CMake build, which upstream's own CI runs for Linux x86_64 and
+#   Android x86_64. .github/litert_lm/litert_dart_shared.cmake adds the shared
+#   library target that the CMake build lacks.
+# - macOS arm64 and Windows x64: upstream's CMake build is not supported there
+#   (its CI builds those with Bazel), so these jobs take the library from
+#   upstream's official C API release zip of the same version, pinned by
+#   SHA-256.
+#
+# Pull requests that touch the native build build and test every target
+# without publishing. Pushes to main and manual runs on main also publish.
+name: Native libraries
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/native-build.yml'
+      - '.github/scripts/**'
+      - '.github/litert_lm/**'
+      - '.github/smoke/**'
+      - 'src/**'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Releases are named after the commit, so builds of one ref run one after the
+# other instead of racing for the release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  LITERT_LM_VERSION: '0.20.1'
+  # sha256 of https://github.com/google-ai-edge/LiteRT-LM/archive/refs/tags/v0.20.1.tar.gz
+  LITERT_LM_SOURCE_SHA256: 'dbdf72e2eba78c385404dfafd8248e1cd2a486dbb52d53cdda537d8e03fea8f9'
+  # Upstream's prebuilt C API for the targets its CMake build doesn't support.
+  LITERT_LM_C_API_ZIP: 'litert_lm_c_api-1.1.0.zip'
+  LITERT_LM_C_API_ZIP_SHA256: '0868ebc7862bd75dba0199458b03f6cf8daeffb64024ecaef29c763ab1a5157d'
+  # Tiny test model from the same upstream tag, for the smoke tests. Its
+  # answers are gibberish; it only shows that generation runs end to end.
+  SMOKE_MODEL_SHA256: '36c6cc10f140e5e3526c0838ebb5ce74142b3c0ce8d1356c7d6d0ff50de6a288'
+
+jobs:
+  # Pull requests only build the libraries when they change the native build.
+  changes:
+    name: Detect native build changes
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.diff.outputs.native }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check for changes to the native build
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" != pull_request ]]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          echo "$changed"
+          if grep -qE '^(\.github/(workflows/native-build\.yml|scripts/|litert_lm/|smoke/)|src/)' <<<"$changed"; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-linux:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    name: Build Linux (${{ matrix.arch }})
+    # Ubuntu 22.04 (glibc 2.35) keeps the libraries loadable on Ubuntu 22.04+,
+    # Debian 12+ and RHEL 9+. Upstream builds on 24.04.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -yq build-essential cmake make pkg-config \
+            openjdk-17-jdk-headless git curl unzip tar python3 python3-dev \
+            python3-pip python3-numpy zlib1g-dev libssl-dev libpng-dev \
+            libcurl4-openssl-dev golang-go patchelf lsb-release wget \
+            software-properties-common gnupg
+          # Upstream builds with clang 18 (Ubuntu 24.04); 22.04 ships older.
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 18
+          sudo apt-get install -yq lld-18
+          for tool in clang clang++ lld ld.lld llvm-ar llvm-ranlib; do
+            sudo ln -sf "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
+          done
+          # CMake >= 3.25.
+          python3 -m pip install --user 'cmake>=3.28,<4'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Download and verify the LiteRT-LM source
+        run: .github/scripts/fetch_litert_lm_source.sh
+
+      - name: Build LiteRT-LM and the stream proxy
+        run: |
+          clang --version
+          cmake --version
+          export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          .github/scripts/build_litert_lm.sh linux-${{ matrix.arch }} litert-lm-src artifacts
+          df -h /
+
+      - name: Check exports and dependencies
+        run: |
+          set -euxo pipefail
+          .github/scripts/check_exports.sh artifacts/liblitert-lm-linux-${{ matrix.arch }}.so litert_lm elf
+          .github/scripts/check_exports.sh artifacts/liblitert_dart_stream_proxy-linux-${{ matrix.arch }}.so stream_proxy elf
+          for f in artifacts/*.so; do
+            readelf -d "$f" | grep -E 'NEEDED|SONAME'
+            # Only system libraries.
+            if readelf -d "$f" | grep NEEDED | grep -vE '\[(libc|libm|libdl|libpthread|librt|libz|libgcc_s)\.so|\[ld-linux'; then
+              echo "unexpected dependency in $f" >&2
+              exit 1
+            fi
+            glibc="$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+            echo "$f needs ${glibc}"
+            # The runner's glibc is the floor.
+            [[ "$(printf '%s\n' "${glibc}" GLIBC_2.35 | sort -V | tail -1)" == GLIBC_2.35 ]]
+          done
+
+      - name: Smoke-test
+        run: |
+          set -euxo pipefail
+          cc -O2 -o smoke .github/smoke/litert_lm_smoke.c -ldl
+          ./smoke "$PWD/artifacts/liblitert-lm-linux-${{ matrix.arch }}.so" \
+            "$PWD/artifacts/liblitert_dart_stream_proxy-linux-${{ matrix.arch }}.so" \
+            litert-lm-src/runtime/testdata/test_lm.litertlm
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  build-android:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    name: Build Android (${{ matrix.arch }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          # setup-ndk downloads its own NDK, so the preinstalled SDK can go too.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -yq build-essential cmake make pkg-config \
+            openjdk-17-jdk-headless git curl unzip tar python3 python3-dev \
+            python3-pip python3-numpy zlib1g-dev libssl-dev libpng-dev \
+            libcurl4-openssl-dev golang-go patchelf lsb-release wget \
+            software-properties-common gnupg
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 18
+          sudo apt-get install -yq lld-18
+          for tool in clang clang++ lld ld.lld llvm-ar llvm-ranlib; do
+            sudo ln -sf "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
+          done
+          python3 -m pip install --user 'cmake>=3.28,<4'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28b
+          add-to-path: false
+
+      - name: Download and verify the LiteRT-LM source
+        run: .github/scripts/fetch_litert_lm_source.sh
+
+      - name: Build LiteRT-LM and the stream proxy
+        env:
+          NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euxo pipefail
+          # Upstream's Android preset expects the NDK here.
+          mkdir -p "$HOME/android-ndk"
+          ln -sfn "${NDK}" "$HOME/android-ndk/android-ndk-r28b"
+          export ANDROID_NDK_ROOT="$HOME/android-ndk/android-ndk-r28b"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT}"
+          export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          .github/scripts/build_litert_lm.sh android-${{ matrix.arch }} litert-lm-src artifacts
+          df -h /
+
+      - name: Check exports, dependencies and alignment
+        env:
+          NDK: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euxo pipefail
+          TC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export NM="${TC}/llvm-nm"
+          .github/scripts/check_exports.sh artifacts/liblitert-lm-android-${{ matrix.arch }}.so litert_lm elf
+          .github/scripts/check_exports.sh artifacts/liblitert_dart_stream_proxy-android-${{ matrix.arch }}.so stream_proxy elf
+          for f in artifacts/*.so; do
+            "${TC}/llvm-readelf" -d "$f" | grep -E 'NEEDED|SONAME'
+            # Only libraries every Android device has.
+            if "${TC}/llvm-readelf" -d "$f" | grep NEEDED | grep -vE '\[(libc|libm|libdl|liblog|libz|libandroid)\.so'; then
+              echo "unexpected dependency in $f" >&2
+              exit 1
+            fi
+            # Every PT_LOAD segment must be 16 KB aligned (Android 15+).
+            "${TC}/llvm-readelf" -lW "$f" | awk '$1 == "LOAD" { print; if ($NF != "0x4000") bad = 1 } END { exit bad }'
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-${{ matrix.arch }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  prebuilt-macos:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    name: Package macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download and verify upstream's C API release
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 5 -o capi.zip \
+            "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v${LITERT_LM_VERSION}/${LITERT_LM_C_API_ZIP}"
+          echo "${LITERT_LM_C_API_ZIP_SHA256}  capi.zip" | shasum -a 256 -c -
+          unzip -q capi.zip 'lib/macos_arm64/*' -d capi
+          mkdir -p artifacts
+          cp capi/lib/macos_arm64/liblitert-lm.dylib artifacts/liblitert-lm-macos-arm64.dylib
+          # Upstream's install name is @rpath/liblitert-lm.so; use the file's
+          # real name, then sign again (ad hoc) since that changes the binary.
+          install_name_tool -id @rpath/liblitert-lm.dylib artifacts/liblitert-lm-macos-arm64.dylib
+          codesign --force --sign - artifacts/liblitert-lm-macos-arm64.dylib
+
+      - name: Build the stream proxy
+        run: |
+          set -euxo pipefail
+          cc -std=c99 -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 \
+            -mmacosx-version-min=14.0 -fvisibility=hidden \
+            -install_name @rpath/liblitert_dart_stream_proxy.dylib \
+            -o artifacts/liblitert_dart_stream_proxy-macos-arm64.dylib \
+            src/litert_dart_stream_proxy.c
+          strip -x artifacts/liblitert_dart_stream_proxy-macos-arm64.dylib
+          codesign --force --sign - artifacts/liblitert_dart_stream_proxy-macos-arm64.dylib
+
+      - name: Check exports and dependencies
+        run: |
+          set -euxo pipefail
+          .github/scripts/check_exports.sh artifacts/liblitert-lm-macos-arm64.dylib litert_lm macho
+          .github/scripts/check_exports.sh artifacts/liblitert_dart_stream_proxy-macos-arm64.dylib stream_proxy macho
+          for f in artifacts/*.dylib; do
+            otool -D "$f"
+            otool -L "$f"
+            lipo -info "$f"
+          done
+
+      - name: Smoke-test
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 5 -o test_lm.litertlm \
+            "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/v${LITERT_LM_VERSION}/runtime/testdata/test_lm.litertlm"
+          echo "${SMOKE_MODEL_SHA256}  test_lm.litertlm" | shasum -a 256 -c -
+          cc -O2 -o smoke .github/smoke/litert_lm_smoke.c
+          ./smoke "$PWD/artifacts/liblitert-lm-macos-arm64.dylib" \
+            "$PWD/artifacts/liblitert_dart_stream_proxy-macos-arm64.dylib" test_lm.litertlm
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: artifacts/*
+          if-no-files-found: error
+
+  prebuilt-windows:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    name: Package Windows (x64)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download and verify upstream's C API release
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 5 -o capi.zip \
+            "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v${LITERT_LM_VERSION}/${LITERT_LM_C_API_ZIP}"
+          echo "${LITERT_LM_C_API_ZIP_SHA256}  capi.zip" | sha256sum -c -
+          unzip -q capi.zip 'lib/windows_x86_64/*' -d capi
+          mkdir -p artifacts
+          cp capi/lib/windows_x86_64/bin/litert-lm.dll artifacts/litert-lm-windows-x64.dll
+
+      - name: Build the stream proxy
+        run: |
+          set -euxo pipefail
+          # Static CRT, like upstream's DLL: no Visual C++ redistributable.
+          MSYS_NO_PATHCONV=1 cl -nologo -O2 -W3 -WX -MT -LD src/litert_dart_stream_proxy.c \
+            -Fe:artifacts/litert_dart_stream_proxy-windows-x64.dll -link -NOIMPLIB -NOEXP
+          rm -f artifacts/*.lib artifacts/*.exp litert_dart_stream_proxy.obj
+
+      - name: Check exports and dependencies
+        run: |
+          set -euxo pipefail
+          .github/scripts/check_exports.sh artifacts/litert-lm-windows-x64.dll litert_lm pe
+          .github/scripts/check_exports.sh artifacts/litert_dart_stream_proxy-windows-x64.dll stream_proxy pe
+          for f in artifacts/*.dll; do
+            MSYS_NO_PATHCONV=1 dumpbin /headers "$f" | grep -i machine
+            deps="$(MSYS_NO_PATHCONV=1 dumpbin /dependents "$f" | tr -d '\r' | grep -iE '^\s+\S+\.dll$' || true)"
+            echo "$deps"
+            if echo "$deps" | grep -iqE 'vcruntime|msvcp|ucrtbase|api-ms-win-crt'; then
+              echo "unexpected CRT dependency in $f" >&2
+              exit 1
+            fi
+          done
+
+      - name: Smoke-test
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 5 -o test_lm.litertlm \
+            "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/v${LITERT_LM_VERSION}/runtime/testdata/test_lm.litertlm"
+          echo "${SMOKE_MODEL_SHA256}  test_lm.litertlm" | sha256sum -c -
+          MSYS_NO_PATHCONV=1 cl -nologo -O2 .github/smoke/litert_lm_smoke.c -Fe:smoke.exe
+          ./smoke.exe "$(cygpath -w "$PWD/artifacts/litert-lm-windows-x64.dll")" \
+            "$(cygpath -w "$PWD/artifacts/litert_dart_stream_proxy-windows-x64.dll")" test_lm.litertlm
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: artifacts/*.dll
+          if-no-files-found: error
+
+  collect:
+    name: Verify artifacts and write SHA256SUMS.txt
+    runs-on: ubuntu-latest
+    needs: [build-linux, build-android, prebuilt-macos, prebuilt-windows]
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      publish: ${{ steps.tag.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          # Only the per-target libraries: a re-run also sees the artifacts
+          # uploaded by earlier attempts of this run.
+          pattern: '{linux,macos,android,windows}-*'
+          path: release-assets
+          merge-multiple: true
+
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Determine the release tag
+        id: tag
+        env:
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" != pull_request && "${GITHUB_REF}" == refs/heads/main ]]; then
+            tag="native-${LITERT_LM_VERSION}-$(date -u +%Y%m%d)-${COMMIT::12}"
+            publish=true
+          else
+            tag="native-${LITERT_LM_VERSION}-ci"
+            publish=false
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${tag} (publish: ${publish})"
+
+      # Checks that the artifacts are exactly the ones the hook expects (the
+      # tool fails on a missing one) and writes SHA256SUMS.txt.
+      - name: Verify the artifacts and write SHA256SUMS.txt
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dart pub get
+          dart run tool/regenerate_hashes.dart --version "${TAG}" --dir release-assets --output /tmp/hashes.dart
+          cat /tmp/hashes.dart
+          expected="$(sed -n "s/^  '\(.*\)':$/\1/p" /tmp/hashes.dart | sort)"
+          actual="$(ls -1 release-assets | sort)"
+          if [[ "${expected}" != "${actual}" ]]; then
+            echo "unexpected files in release-assets:" >&2
+            diff <(echo "${expected}") <(echo "${actual}") >&2 || true
+            exit 1
+          fi
+          cd release-assets
+          sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+          file *
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Publish the GitHub release
+    runs-on: ubuntu-latest
+    needs: [collect]
+    if: needs.collect.outputs.publish == 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-bundle
+          path: release-assets
+
+      - name: Verify SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum -c SHA256SUMS.txt
+
+      # hashes.dart pins the assets by hash, so a release's assets are never
+      # replaced. Delete a failed release to build a commit again.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TAG: ${{ needs.collect.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Native libraries of LiteRT-LM ${LITERT_LM_VERSION} for the \`fetch\` build mode of litert_dart, built from ${COMMIT} by [this run](${RUN_URL}).
+
+          - Linux and Android: \`liblitert-lm\` built with upstream's CMake build from https://github.com/google-ai-edge/LiteRT-LM/archive/refs/tags/v${LITERT_LM_VERSION}.tar.gz (SHA-256 \`${LITERT_LM_SOURCE_SHA256}\`).
+          - macOS arm64 and Windows x64: \`liblitert-lm\` from upstream's [${LITERT_LM_C_API_ZIP}](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v${LITERT_LM_VERSION}) (SHA-256 \`${LITERT_LM_C_API_ZIP_SHA256}\`).
+          - \`liblitert_dart_stream_proxy\`: built from \`src/litert_dart_stream_proxy.c\`.
+
+          LiteRT-LM is licensed under the Apache License 2.0. See \`SHA256SUMS.txt\` for checksums.
+          EOF
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            if [[ "$(gh release view "${TAG}" --json assets --jq '.assets | length')" -ne 0 ]]; then
+              echo "::error::Release ${TAG} already has assets. Delete the release to upload new ones."
+              exit 1
+            fi
+          else
+            gh release create "${TAG}" --target "${COMMIT}" --latest=false \
+              --title "${TAG}" --notes-file notes.md
+          fi
+          gh release upload "${TAG}" release-assets/*
+          echo "Published ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_STEP_SUMMARY"
+
+  # Pins the new release in hashes.dart. Re-hashes the published assets (not
+  # the workflow artifacts), so the pin matches what `fetch` downloads.
+  pin:
+    name: Open the pull request that pins the release
+    runs-on: ubuntu-latest
+    needs: [collect, release]
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Pin the hashes
+        env:
+          TAG: ${{ needs.collect.outputs.tag }}
+          BASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download
+        run: |
+          set -euo pipefail
+          dart pub get
+          dart run tool/regenerate_hashes.dart --version "${TAG}" --base-url "${BASE_URL}"
+          dart format lib/src/hook_helpers/hashes.dart
+          git diff --stat
+
+      # Pull requests opened with the default GITHUB_TOKEN need "Allow GitHub
+      # Actions to create and approve pull requests" in the repository
+      # settings, and don't trigger other workflows. Without the setting this
+      # pushes the branch and links to it instead.
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.collect.outputs.tag }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.collect.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          branch="pin-${TAG}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "${branch}"
+          git commit -am "Pin the native libraries of ${TAG}"
+          git push origin "${branch}"
+          body="Pins the SHA-256 hashes of the libraries in [${TAG}](${RELEASE_URL}), published by [this run](${RUN_URL}). The hashes were computed from the published release assets."
+          if ! gh pr create --base main --head "${branch}" \
+              --title "Pin the native libraries of ${TAG}" --body "${body}"; then
+            url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${branch}?expand=1"
+            echo "::warning::Could not open the pull request. Open it from ${url}"
+            echo "Open the pin pull request from ${url}" >> "$GITHUB_STEP_SUMMARY"
+          fi

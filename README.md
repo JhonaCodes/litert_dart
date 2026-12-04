@@ -27,25 +27,15 @@ official LiteRT-LM native binaries. Same engine, no Flutter, no UI.
 
 ## Install
 
-In the consuming project's `pubspec.yaml`:
-
-```yaml
-dependencies:
-  litert_dart: ^0.1.0
-```
-
-Then, **once**, download the native binaries into your project:
-
 ```bash
-dart pub get
-dart run litert_dart:fetch_natives   # → ./native/<platform>/
+dart pub add litert_dart
 ```
 
-`fetch_natives` downloads the platform archive from **this project's own GitHub
-release** (`JhonaCodes/litert_dart`, tag `native-v0.13.1`), **verifies SHA256**,
-and extracts the libraries into `./native/<platform>/`. They are not committed
-(they go in `.gitignore`). Hosting them on our own release means the package does
-not depend on any third party for the binaries.
+That is all. The package's build hook downloads the LiteRT-LM libraries for
+your platform from this project's GitHub releases on the first `dart run`,
+`dart test` or `dart build`, checks them against the SHA-256 hashes pinned in
+the package, and bundles them with your app. See
+[Native libraries](#native-libraries) for using your own libraries instead.
 
 ## Models
 
@@ -75,15 +65,50 @@ not load in a pure-Dart process: LiteRT-LM looks up the accelerator as a
 inside a Flutter `.app`. Enabling GPU would require placing that framework on the
 loader's search path (roadmap).
 
-## Native library resolution
+## Native libraries
 
-`nativeLibDir()` (synchronous) searches in this order:
+litert_dart needs two native libraries: LiteRT-LM's C API (`liblitert-lm`) and
+a tiny helper of this package (`liblitert_dart_stream_proxy`, from
+[`src/`](src/litert_dart_stream_proxy.c)) that hands streamed tokens from
+LiteRT-LM's thread to Dart. The build hook in [`hook/build.dart`](hook/build.dart)
+provides both as [code assets](https://dart.dev/tools/hooks), so there are no
+paths to set up.
 
-1. `LITERTLM_LIB_DIR` env var (always wins).
-2. `./native/<platform>` — what `fetch_natives` populates.
-3. The flutter_gemma cache (`~/Library/Caches/flutter_gemma/native/…`), if present.
+Prebuilt libraries exist for `linux-x64`, `linux-arm64`, `macos-arm64`,
+`windows-x64`, `android-arm64` and `android-x64`. Linux and Android are built
+from the LiteRT-LM sources, macOS and Windows come from LiteRT-LM's own C API
+release; see [RELEASING.md](RELEASING.md). Other targets fail at build time
+with a message pointing here.
 
-Platforms: `macos_arm64`, `linux_x86_64`, `linux_arm64`.
+You can change where the libraries come from in your app's `pubspec.yaml`:
+
+```yaml
+hooks:
+  user_defines:
+    litert_dart:
+      buildMode: local    # fetch (default), local or system
+      localPath: native   # relative to this pubspec.yaml
+```
+
+- `fetch` downloads the pinned prebuilt libraries (the default).
+- `local` bundles libraries from `localPath`, a directory with
+  `liblitert-lm.so` (`.dylib`, or `litert-lm.dll` on Windows) and optionally
+  `liblitert_dart_stream_proxy.so`. The `lib/<platform>/` folders of
+  LiteRT-LM's `litert_lm_c_api-*.zip` release work as they are.
+  `localLitertLmPath` and `localStreamProxyPath` point at single files instead.
+- `system` lets the system loader find LiteRT-LM by name, or by the path in
+  `litertLmLibrary`.
+
+In `local` and `system` mode the stream helper is still downloaded unless you
+provide it (`liblitert_dart_stream_proxy` in `localPath`, or
+`streamProxyLibrary`). LiteRT-LM has to implement C API 1.1 or a later 1.x;
+litert_dart checks this when it loads a model.
+
+Before 0.4.0 the libraries were fetched with `dart run litert_dart:fetch_natives`
+and found through `LITERTLM_LIB_DIR` or `./native/<platform>`. Neither is
+needed anymore. `fetch_natives` only prints a notice now, and
+`LITERTLM_LIB_DIR` is ignored with a warning; use `buildMode: local` with
+`localPath` set to the same directory instead.
 
 ## Logs / noise
 
@@ -95,23 +120,23 @@ raise them with `LITERT_DART_VERBOSE=1` (or `2`).
 ## Compiling to an executable
 
 ```bash
-dart compile exe bin/your_server.dart -o build/your_server
-LITERTLM_LIB_DIR=/path/native/<platform> ./build/your_server
+dart build cli --target bin/your_server.dart
+./build/cli/<platform>/bundle/bin/your_server
 ```
 
-Under AOT there is no package-relative resolution: pass `LITERTLM_LIB_DIR`
-pointing at the directory with the libraries (or keep `./native/<platform>`
-next to the binary).
+`dart build cli` puts the native libraries next to the executable in the
+bundle, so ship the whole `bundle/` directory. (`dart compile exe` does not
+support build hooks.)
 
 ## Status and credits
 
-Status: **working** (verified with Gemma-4 E2B on macOS arm64, CPU). Linux is
-wired and analyzer-clean; run it on a real Linux host to confirm.
+Status: **working** (verified with Gemma-4 E2B on macOS arm64, CPU). The 0.4.0
+libraries were verified on Linux x64 (CPU) with a small test model.
 
 The FFI layer is derived from
 [`flutter_gemma`](https://github.com/DenisovAV/flutter_gemma) (MIT, © Sasha
-Denisov), adapted to run without Flutter. The prebuilt native libraries are built
-from LiteRT-LM (Apache-2.0) and re-hosted on this project's releases. See
-[`LICENSE`](LICENSE).
+Denisov), adapted to run without Flutter. The prebuilt native libraries are
+LiteRT-LM (Apache-2.0), built by this project's release workflow and hosted on
+its releases. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
 Architecture and decisions: [`doc/architecture.md`](doc/architecture.md).

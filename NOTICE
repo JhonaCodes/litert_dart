@@ -3,6 +3,10 @@ litert_dart
 The `dart:ffi` bindings and LiteRT-LM client under `lib/src/client/` are
 derived from the `flutter_gemma` / `flutter_gemma_litertlm` packages
 (https://github.com/DenisovAV/flutter_gemma), MIT-licensed by Sasha Denisov,
-adapted here to run without Flutter. The prebuilt native libraries fetched by
-`bin/fetch_natives.dart` are the LiteRT-LM binaries distributed from that
-project's GitHub releases and remain under their respective licenses.
+adapted here to run without Flutter.
+
+The prebuilt native libraries downloaded by `hook/build.dart` are LiteRT-LM
+(https://github.com/google-ai-edge/LiteRT-LM, Apache-2.0), built or
+repackaged by `.github/workflows/native-build.yml`, and remain under their
+respective licenses. The LiteRT-LM C API headers in `third_party/litert_lm/`
+are Apache-2.0 as well, see `third_party/litert_lm/LICENSE`.

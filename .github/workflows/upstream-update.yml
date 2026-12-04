@@ -1,0 +1,84 @@
+# Weekly (and on manual runs), moves native-build.yml to the latest LiteRT-LM
+# release and opens a pull request. On that pull request, native-build.yml
+# builds and smoke-tests every target from the new sources without releasing.
+# Once merged, native-build.yml publishes a release and opens the pull request
+# that pins it.
+#
+# LiteRT-LM's C API follows semantic versioning, so a new minor version only
+# adds functions. Still check that lib/src/client/ compiles against the
+# regenerated bindings (ci.yml does) before merging.
+#
+# Pull requests opened with the default GITHUB_TOKEN need "Allow GitHub
+# Actions to create and approve pull requests" in the repository settings and
+# don't trigger other workflows; close and reopen the pull request to run CI
+# (or see RELEASING.md for using a personal token).
+name: Update LiteRT-LM
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # Mondays at 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'LiteRT-LM version, like 0.21.0 (default: latest release)'
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    # Forks don't need weekly update pull requests.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'JhonaCodes/litert_dart'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Install libclang for ffigen
+        run: sudo apt-get update && sudo apt-get install -yq libclang-dev
+
+      - name: Update LiteRT-LM
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: bash .github/scripts/bump_litert_lm.sh "${VERSION}"
+
+      - name: Open the pull request
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bump.outputs.version }}
+          PREVIOUS: ${{ steps.bump.outputs.previous }}
+        run: |
+          set -euo pipefail
+          branch="update-litert-lm-${VERSION}"
+          if git ls-remote --exit-code --heads origin "${branch}" >/dev/null; then
+            echo "Branch ${branch} already exists."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "${branch}"
+          git add .github/workflows/native-build.yml third_party/litert_lm lib/src/client/litert_lm_bindings.dart
+          git commit -m "Update LiteRT-LM to ${VERSION}"
+          git push origin "${branch}"
+          body="Moves the native build from LiteRT-LM ${PREVIOUS} to [${VERSION}](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v${VERSION}): source and C API zip checksums, the vendored C API headers and the regenerated bindings. native-build.yml builds and smoke-tests all targets on this pull request."
+          if ! gh pr create --base main --head "${branch}" \
+              --title "Update LiteRT-LM to ${VERSION}" --body "${body}"; then
+            url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${branch}?expand=1"
+            echo "::warning::Could not open the pull request. Open it from ${url}"
+            echo "Open the update pull request from ${url}" >> "$GITHUB_STEP_SUMMARY"
+          fi
