@@ -3,6 +3,10 @@ import 'dart:io';
 
 /// Binary subdirectory for the current platform/ABI, using the same names as
 /// the official LiteRT-LM release archives.
+@Deprecated(
+  'The build hook bundles the native libraries now; no directory is needed. '
+  'Will be removed in the next release.',
+)
 String platformDir() {
   if (Platform.isMacOS) return 'macos_arm64';
   if (Platform.isLinux) {
@@ -25,10 +29,18 @@ String platformDir() {
 ///
 /// Throws [StateError] if no existing directory is found, with a hint to run
 /// the fetcher.
+///
+/// Since 0.4.0 litert_dart does not use this directory: the build hook bundles
+/// the native libraries (see "Native libraries" in the README).
+@Deprecated(
+  'The build hook bundles the native libraries now; no directory is needed. '
+  'Will be removed in the next release.',
+)
 String nativeLibDir() {
   final override = Platform.environment['LITERTLM_LIB_DIR'];
   if (override != null && override.isNotEmpty) return override;
 
+  // ignore: deprecated_member_use_from_same_package
   final platform = platformDir();
 
   final local = '${Directory.current.path}/native/$platform';

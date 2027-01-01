@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.0
+
+- The native libraries come with the package now: a build hook
+  (`hook/build.dart`) downloads them on the first `dart run`, `dart test` or
+  `dart build`, checks their SHA-256 and bundles them as code assets. No more
+  `fetch_natives` step, `./native/` directory or `LITERTLM_LIB_DIR`.
+- New `local` and `system` build modes under
+  `hooks.user_defines.litert_dart` for using your own LiteRT-LM libraries
+  (see "Native libraries" in the README). `LITERTLM_LIB_DIR` is ignored with a
+  warning; `buildMode: local` with `localPath` replaces it.
+- The libraries are Google's own LiteRT-LM builds (any C API 1.x from 1.1;
+  checked with 0.21.0, C API 1.2), packaged locally with
+  `tool/package_natives.sh`. Android is new. The bindings are regenerated with
+  ffigen as `@Native` functions against the upstream C API, which no longer
+  needs the flutter_gemma patches.
+- `LiteRtModel.startChat` opens a `LiteRtChat`: a conversation that keeps its
+  context between messages, with a system message, sampling options, `stop()`
+  and `metrics` (token counts and speed measured by the engine).
+- LoRA adapters: `load(..., loraRank:)` and `startChat(loraPath:)`. The
+  `.litertlm` file must have been exported with LoRA inputs of that rank.
+- `load` accepts `cacheDir` (`':nocache'` turns the weight cache off) and
+  `threads`.
+- `dart run litert_dart:fetch_natives` only prints a deprecation notice, and
+  `nativeLibDir()` / `platformDir()` are deprecated. Both will be removed in
+  the next release.
+- To compile an executable, use `dart build cli` (it bundles the libraries)
+  instead of `dart compile exe`.
+
 ## 0.3.0
 
 - `ask`/`askStream` accept an optional `maxOutputTokens` to cap the answer

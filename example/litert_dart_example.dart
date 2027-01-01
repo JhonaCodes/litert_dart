@@ -1,8 +1,5 @@
 // Minimal litert_dart example: load a .litertlm model and ask a question.
 //
-// First download the native binaries once:
-//   dart run litert_dart:fetch_natives
-//
 // Usage:
 //   dart run example/litert_dart_example.dart /path/to/model.litertlm "Your question"
 import 'dart:io';
