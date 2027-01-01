@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:mutex/mutex.dart';
 
 import 'client/litert_lm_client.dart';
+import 'litert_chat.dart';
 
 /// A LiteRT-LM (`.litertlm`) model loaded in memory for on-device inference,
 /// 100% local and without Flutter.
@@ -24,7 +25,13 @@ import 'client/litert_lm_client.dart';
 /// uses a fresh conversation (no context carried over between prompts). For
 /// conversational memory, build the history into the prompt yourself.
 class LiteRtModel {
-  LiteRtModel._(this._client, this.modelPath, this.backend, this.maxTokens);
+  LiteRtModel._(
+    this._client,
+    this.modelPath,
+    this.backend,
+    this.maxTokens,
+    this.loraRank,
+  );
 
   final LiteRtLmFfiClient _client;
 
@@ -36,6 +43,10 @@ class LiteRtModel {
 
   /// Context window (tokens) the engine was created with.
   final int maxTokens;
+
+  /// Rank of the LoRA adapters this model accepts, or null if it was loaded
+  /// without LoRA support.
+  final int? loraRank;
 
   final Mutex _lock = Mutex();
   bool _closed = false;
@@ -55,6 +66,12 @@ class LiteRtModel {
   ///   multimodal models like Gemma-4). Required to pass images to [ask]. Adds
   ///   overhead; on CPU, image analysis is slow.
   /// - [maxImages]: max images per request when [enableVision] is true.
+  /// - [loraRank]: rank of the LoRA adapters that [startChat] will attach. The
+  ///   `.litertlm` file must have been exported with LoRA inputs of that rank.
+  /// - [cacheDir]: where the engine keeps its prepared copy of the weights,
+  ///   about as large as the model, that makes later loads faster. By default
+  ///   it goes next to the model; `':nocache'` turns it off.
+  /// - [threads]: CPU threads to use. Null = the engine's default.
   ///
   /// The native libraries are bundled by the package's build hook (see
   /// "Native libraries" in the README). Throws if the engine cannot be
@@ -65,6 +82,9 @@ class LiteRtModel {
     int maxTokens = 2048,
     bool enableVision = false,
     int maxImages = 1,
+    int? loraRank,
+    String? cacheDir,
+    int? threads,
   }) async {
     final client = LiteRtLmFfiClient();
     await client.initialize(
@@ -73,8 +93,11 @@ class LiteRtModel {
       maxTokens: maxTokens,
       enableVision: enableVision,
       maxNumImages: enableVision ? maxImages : 0,
+      loraRank: loraRank,
+      cacheDir: cacheDir,
+      numThreads: threads,
     );
-    return LiteRtModel._(client, modelPath, backend, maxTokens);
+    return LiteRtModel._(client, modelPath, backend, maxTokens, loraRank);
   }
 
   /// Answers [prompt] and returns the full text (concatenates the stream).
@@ -125,6 +148,48 @@ class LiteRtModel {
     } finally {
       _lock.release();
     }
+  }
+
+  /// Opens a conversation that remembers the previous messages.
+  ///
+  /// - [systemMessage]: instructions that apply to the whole conversation.
+  /// - [loraPath]: LoRA adapter (`.tflite`) used only by this conversation.
+  ///   Requires [load] with `loraRank`.
+  /// - [temperature], [topK], [topP], [seed]: sampling. Use `topK: 1` for the
+  ///   same answer every time.
+  /// - [maxOutputTokens]: cap for each reply.
+  ///
+  /// Close it with [LiteRtChat.close] when done.
+  LiteRtChat startChat({
+    String? systemMessage,
+    String? loraPath,
+    double temperature = 0.8,
+    int topK = 40,
+    double? topP,
+    int seed = 1,
+    int? maxOutputTokens,
+  }) {
+    if (_closed) {
+      throw StateError('LiteRtModel has already been closed.');
+    }
+    if (loraPath != null && loraRank == null) {
+      throw StateError(
+        'A LoRA adapter needs the model loaded with LiteRtModel.load(..., '
+        'loraRank: <rank of the adapter>).',
+      );
+    }
+    return LiteRtChat.internal(
+      _client.createConversationHandle(
+        systemMessage: systemMessage,
+        loraPath: loraPath,
+        temperature: temperature,
+        topK: topK,
+        topP: topP,
+        seed: seed,
+        maxOutputTokens: maxOutputTokens,
+      ),
+      _lock,
+    );
   }
 
   /// Releases the engine and the model's memory. After this the object is unusable.

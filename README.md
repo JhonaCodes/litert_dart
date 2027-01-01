@@ -47,15 +47,38 @@ the package, and bundles them with your app. See
 
 | Member | Description |
 |---|---|
-| `LiteRtModel.load(path, {backend, maxTokens})` | Load the `.litertlm` into RAM. `backend`: `'cpu'` (default) or `'gpu'`. |
+| `LiteRtModel.load(path, {backend, maxTokens, threads, cacheDir, loraRank})` | Load the `.litertlm` into RAM. `backend`: `'cpu'` (default) or `'gpu'`. |
 | `model.ask(prompt) → Future<String>` | Full response. |
 | `model.askStream(prompt) → Stream<String>` | Token-by-token response. |
+| `model.startChat({systemMessage, loraPath, …}) → LiteRtChat` | Conversation that remembers the previous messages: `send`, `stop`, `metrics`, `close`. |
 | `model.close() → Future<void>` | Release the engine/RAM. |
 | `model.isLoaded` | State. |
 
-Calls are **serialized** (the engine allows one live conversation at a time).
-Each call uses a fresh conversation (no context carried over between prompts);
-for conversational memory, build the history into the prompt yourself.
+Generation is **serialized**: one reply at a time per model. `ask` and
+`askStream` start from zero on every call; use `startChat` for a conversation
+that keeps its context.
+
+### LoRA adapters
+
+```dart
+final model = await LiteRtModel.load(path, loraRank: 16);
+final chat = model.startChat(loraPath: '/path/adapter.tflite');
+await for (final text in chat.send('Hello')) {
+  stdout.write(text);
+}
+await chat.close();
+```
+
+The adapter applies only to that conversation. The `.litertlm` file must have
+been exported with LoRA inputs of the same rank; most published files were not.
+
+### On Android
+
+- Needs Android 11 (API 30) or later on arm64.
+- The app has to stay in the foreground: some devices freeze it in the
+  background and the generation stops until it comes back.
+- The first load writes a weight cache about as large as the model. Point
+  `cacheDir` to the app's own directory, or pass `':nocache'`.
 
 ## Backend: CPU vs GPU
 

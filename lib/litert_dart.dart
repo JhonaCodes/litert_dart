@@ -12,5 +12,7 @@
 /// ```
 library;
 
+export 'src/client/shims.dart' show SessionMetrics;
+export 'src/litert_chat.dart' show LiteRtChat;
 export 'src/litert_model.dart' show LiteRtModel;
 export 'src/native_libs.dart' show nativeLibDir, platformDir;

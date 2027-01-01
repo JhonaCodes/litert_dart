@@ -334,6 +334,8 @@ class LiteRtLmFfiClient {
     int maxNumImages = 0,
     bool enableAudio = false,
     bool? enableSpeculativeDecoding,
+    int? loraRank,
+    int? numThreads,
   }) async {
     final initSw = Stopwatch()..start();
     _ensureBindings();
@@ -389,6 +391,35 @@ class LiteRtLmFfiClient {
           );
         } finally {
           calloc.free(cacheDirPtr);
+        }
+      }
+
+      if (numThreads != null) {
+        _check(
+          litert_lm_engine_settings_set_num_threads(settings, numThreads),
+          'litert_lm_engine_settings_set_num_threads',
+        );
+      }
+
+      // The engine only accepts adapters of a rank declared before it is
+      // created. The model itself must be exported with LoRA inputs.
+      if (loraRank != null) {
+        final ranks = calloc<Int>()..value = loraRank;
+        try {
+          _check(
+            litert_lm_engine_settings_set_lora_rank(settings, loraRank),
+            'litert_lm_engine_settings_set_lora_rank',
+          );
+          _check(
+            litert_lm_engine_settings_set_supported_lora_ranks(
+              settings,
+              ranks,
+              1,
+            ),
+            'litert_lm_engine_settings_set_supported_lora_ranks',
+          );
+        } finally {
+          calloc.free(ranks);
         }
       }
 
@@ -565,6 +596,7 @@ class LiteRtLmFfiClient {
     double? topP,
     int seed = 1,
     int? maxOutputTokens,
+    String? loraPath,
   }) {
     final conv = _createRawConversation(
       systemMessage: systemMessage,
@@ -575,6 +607,7 @@ class LiteRtLmFfiClient {
       topP: topP,
       seed: seed,
       maxOutputTokens: maxOutputTokens,
+      loraPath: loraPath,
     );
     gemmaLog('[LiteRtLmFfi] Conversation created');
     final handle = LiteRtLmConversationHandle._(this, conv);
@@ -598,6 +631,7 @@ class LiteRtLmFfiClient {
     double? topP,
     int seed = 1,
     int? maxOutputTokens,
+    String? loraPath,
   }) {
     _assertInitialized();
 
@@ -610,6 +644,7 @@ class LiteRtLmFfiClient {
     final systemPtr = systemMessage?.toNativeUtf8();
     final toolsPtr = toolsJson?.toNativeUtf8();
     final messagesPtr = messagesJson?.toNativeUtf8();
+    final loraPtr = loraPath?.toNativeUtf8();
     Pointer<LiteRtLmSessionConfig> sessionConfig = nullptr;
     Pointer<LiteRtLmConversationConfig> convConfig = nullptr;
     try {
@@ -695,6 +730,13 @@ class LiteRtLmFfiClient {
         }
       }
 
+      if (loraPtr != null) {
+        _check(
+          litert_lm_session_config_set_lora_path(sessionConfig, loraPtr.cast()),
+          'litert_lm_session_config_set_lora_path',
+        );
+      }
+
       _check(
         litert_lm_conversation_config_create(out.cast()),
         'litert_lm_conversation_config_create',
@@ -766,6 +808,7 @@ class LiteRtLmFfiClient {
       if (systemPtr != null) calloc.free(systemPtr);
       if (toolsPtr != null) calloc.free(toolsPtr);
       if (messagesPtr != null) calloc.free(messagesPtr);
+      if (loraPtr != null) calloc.free(loraPtr);
     }
   }
 
@@ -781,6 +824,7 @@ class LiteRtLmFfiClient {
     double? topP,
     int seed = 1,
     int? maxOutputTokens,
+    String? loraPath,
   }) {
     _legacyHandle?.close();
     _legacyHandle = createConversationHandle(
@@ -791,6 +835,7 @@ class LiteRtLmFfiClient {
       topP: topP,
       seed: seed,
       maxOutputTokens: maxOutputTokens,
+      loraPath: loraPath,
     );
   }
 

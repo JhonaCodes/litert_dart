@@ -15,6 +15,13 @@
   arm64/x64, macOS arm64 and Windows x64. The bindings are regenerated with
   ffigen as `@Native` functions against the upstream C API, which no longer
   needs the flutter_gemma patches.
+- `LiteRtModel.startChat` opens a `LiteRtChat`: a conversation that keeps its
+  context between messages, with a system message, sampling options, `stop()`
+  and `metrics` (token counts and speed measured by the engine).
+- LoRA adapters: `load(..., loraRank:)` and `startChat(loraPath:)`. The
+  `.litertlm` file must have been exported with LoRA inputs of that rank.
+- `load` accepts `cacheDir` (`':nocache'` turns the weight cache off) and
+  `threads`.
 - `dart run litert_dart:fetch_natives` only prints a deprecation notice, and
   `nativeLibDir()` / `platformDir()` are deprecated. Both will be removed in
   the next release.
