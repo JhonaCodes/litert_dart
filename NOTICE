@@ -7,6 +7,6 @@ adapted here to run without Flutter.
 
 The prebuilt native libraries downloaded by `hook/build.dart` are LiteRT-LM
 (https://github.com/google-ai-edge/LiteRT-LM, Apache-2.0), built or
-repackaged by `.github/workflows/native-build.yml`, and remain under their
+repackaged by `tool/package_natives.sh`, and remain under their
 respective licenses. The LiteRT-LM C API headers in `third_party/litert_lm/`
 are Apache-2.0 as well, see `third_party/litert_lm/LICENSE`.

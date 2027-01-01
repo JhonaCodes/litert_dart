@@ -97,10 +97,11 @@ LiteRT-LM's thread to Dart. The build hook in [`hook/build.dart`](hook/build.dar
 provides both as [code assets](https://dart.dev/tools/hooks), so there are no
 paths to set up.
 
-Prebuilt libraries exist for `linux-x64`, `linux-arm64`, `macos-arm64`,
-`windows-x64`, `android-arm64` and `android-x64`. Linux and Android are built
-from the LiteRT-LM sources, macOS and Windows come from LiteRT-LM's own C API
-release; see [RELEASING.md](RELEASING.md). Other targets fail at build time
+The hook knows `linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`,
+`android-arm64` and `android-x64`. LiteRT-LM comes from Google's own C API
+release; see [RELEASING.md](RELEASING.md). Until a release is pinned in
+`lib/src/hook_helpers/hashes.dart`, use the `local` mode below with the files
+that `tool/package_natives.sh` prepares. Other targets fail at build time
 with a message pointing here.
 
 You can change where the libraries come from in your app's `pubspec.yaml`:
@@ -159,7 +160,7 @@ libraries were verified on Linux x64 (CPU) with a small test model.
 The FFI layer is derived from
 [`flutter_gemma`](https://github.com/DenisovAV/flutter_gemma) (MIT, © Sasha
 Denisov), adapted to run without Flutter. The prebuilt native libraries are
-LiteRT-LM (Apache-2.0), built by this project's release workflow and hosted on
+LiteRT-LM (Apache-2.0), published by Google and repackaged on
 its releases. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
 Architecture and decisions: [`doc/architecture.md`](doc/architecture.md).

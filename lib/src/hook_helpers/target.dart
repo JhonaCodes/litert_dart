@@ -113,8 +113,7 @@ final class LiteRtTarget {
   }
 }
 
-/// The targets the release workflow builds (see
-/// .github/workflows/native-build.yml).
+/// The targets a release has to provide (see RELEASING.md).
 const List<LiteRtTarget> supportedTargets = <LiteRtTarget>[
   LiteRtTarget(key: 'linux-x64', os: OS.linux, architecture: Architecture.x64),
   LiteRtTarget(

@@ -2,7 +2,7 @@
 #   dart run ffigen --config ffigen.yaml
 #
 # The headers in third_party/litert_lm/c/ are copied from the LiteRT-LM release
-# that .github/workflows/native-build.yml builds (see LITERT_LM_VERSION there).
+# the bindings target (C API 1.1); any later 1.x library works with them.
 name: LiteRtLmBindings
 description: Bindings for the LiteRT-LM C API.
 output: 'lib/src/client/litert_lm_bindings.dart'

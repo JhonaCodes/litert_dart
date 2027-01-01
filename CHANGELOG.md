@@ -10,9 +10,9 @@
   `hooks.user_defines.litert_dart` for using your own LiteRT-LM libraries
   (see "Native libraries" in the README). `LITERTLM_LIB_DIR` is ignored with a
   warning; `buildMode: local` with `localPath` replaces it.
-- The libraries are LiteRT-LM 0.20.1 (C API 1.1), built by the new
-  `.github/workflows/native-build.yml` for Linux x64/arm64, Android
-  arm64/x64, macOS arm64 and Windows x64. The bindings are regenerated with
+- The libraries are Google's own LiteRT-LM builds (any C API 1.x from 1.1;
+  checked with 0.21.0, C API 1.2), packaged locally with
+  `tool/package_natives.sh`. Android is new. The bindings are regenerated with
   ffigen as `@Native` functions against the upstream C API, which no longer
   needs the flutter_gemma patches.
 - `LiteRtModel.startChat` opens a `LiteRtChat`: a conversation that keeps its

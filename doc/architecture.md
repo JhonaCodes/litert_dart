@@ -28,7 +28,7 @@ bindings resolve them by asset id.
 | Public facade | `lib/src/litert_model.dart` | Ours (JhonaCodes) |
 | Build hook | `hook/build.dart`, `lib/src/hook_helpers/` | Ours |
 | Stream proxy | `src/litert_dart_stream_proxy.c`, `lib/src/client/stream_proxy_bindings.dart` | Ours |
-| Native lib release | `.github/workflows/native-build.yml`, `RELEASING.md` | Ours |
+| Native lib release | `tool/package_natives.sh`, `RELEASING.md` | Ours |
 | Deprecated path helpers | `lib/src/native_libs.dart`, `bin/fetch_natives.dart` | Ours |
 | C binding (FFI) | `lib/src/client/litert_lm_bindings.dart` | ffigen, from upstream `c/*.h` |
 | LiteRT-LM client | `lib/src/client/litert_lm_client.dart` | Derived (patched) |
